@@ -53,7 +53,13 @@ describe("ritualBlocks — resumo datado e marcado como histórico", () => {
     expect(AVISO_RESUMO_E_HISTORICO).toMatch(/mensagens/i);
   });
 
-  it("o fechamento pede a data ao lado de sintoma, urgência e pedido no resumo", () => {
-    expect(CHECKPOINT_INSTRUCTION).toContain("DD/MM");
+  it("o fechamento NÃO pede para datar os fatos do resumo — o modelo inventaria a data", () => {
+    // Regressão do #67, medida em produção em 28/11: com "ponha a data DD/MM ao lado de
+    // sintoma, urgência e pedido", o fechamento carimbou com o dia de HOJE os fatos antigos
+    // que vieram do resumo sem data — "dor no peito e falta de ar (28/11)", que era de 15/11.
+    // A data confiável é a do sistema, no cabeçalho do bloco (ritualBlocks).
+    expect(CHECKPOINT_INSTRUCTION).not.toContain("DD/MM");
+    expect(CHECKPOINT_INSTRUCTION).not.toMatch(/ponha a data/i);
+    expect(CHECKPOINT_INSTRUCTION).toContain("não descreva como atual");
   });
 });
