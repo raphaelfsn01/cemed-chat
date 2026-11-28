@@ -18,7 +18,7 @@
  * daria um teste que reprova por motivo falso e treina o time a ignorá-lo. O que
  * o PRODUTO garante é determinístico: o ritual de abertura do turno lê
  * `lead_checkpoints` (latestCheckpoint → ritualBlocks → bloco "Resumo acumulado
- * da conversa"), e é ali que a decisão da pessoa tem de estar. Este spec lê o
+ * do contato"), e é ali que a decisão da pessoa tem de estar. Este spec lê o
  * MESMO bloco que o motor lê, pela MESMA função, e confere que ele cita a
  * decisão — a diferença entre o agente voltar cego e voltar sabendo.
  *

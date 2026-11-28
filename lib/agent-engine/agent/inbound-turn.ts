@@ -67,6 +67,7 @@ import {
   mensagemDeFallbackDoVeto,
   mensagemDeReescrita,
   performHumanHandoff,
+  prometeTransferencia,
   transferenciaPendente,
 } from './human-handoff';
 import { detectMedicalEmergency, EMERGENCY_MESSAGES } from './medical-emergency';
@@ -106,7 +107,12 @@ import {
 import { readSkillReference, skillHasReferences } from './skill-references';
 import { READ_ONLY_TOOLS, wrapToolsWithBreaker, type ToolBreakerThresholds } from './tool-breaker';
 import { logToolCallSummary, wrapToolsWithCallLog } from './tool-call-log';
-import { alertarTurnoInterrompido, alertarTurnoSemResposta, turnoFicouMudo } from './turn-no-reply';
+import {
+  alertarTransferenciaNaoConcluida,
+  alertarTurnoInterrompido,
+  alertarTurnoSemResposta,
+  turnoFicouMudo,
+} from './turn-no-reply';
 import { conversaJaRespondida, deveReagendarPorJanela, reagendarTurnoPorJanela } from './window-reschedule';
 import {
   agendarAvisoDeTransferencia,
@@ -128,6 +134,11 @@ import { decidePromise } from '../guardrails/promise/engine';
 import { loadPromiseTable } from '../guardrails/promise/table';
 import { classifyPromise } from '../guardrails/promise/semantic';
 import { expectativaDeAtendimento } from '@/lib/escalacao/disponibilidade';
+import {
+  AVISO_DE_TRANSFERENCIA_POR_PRECO,
+  MOTIVO_HANDOFF_PRECO,
+  detectarPerguntaDePreco,
+} from '../guardrails/pergunta-de-preco';
 import { diffCheckpoint } from '@/lib/leads/checkpoint-diff';
 import { emitAgentActivityForContact } from '@/lib/leads/agent-activity';
 import { resolveActiveLeadForContact, type LeadCandidate } from '@/lib/leads/active-lead';
@@ -363,7 +374,13 @@ export const CHECKPOINT_INSTRUCTION =
   'Feche o turno AGORA. Responda SOMENTE com um JSON válido no formato ' +
   '{"commitments": string[], "objections": string[], "next_action": string|null, "rolling_summary": string} ' +
   '— compromissos assumidos, objeções do lead, próxima ação e o resumo acumulado ' +
-  'da conversa até aqui (inclua o que o resumo anterior já dizia). Sem texto fora do JSON.';
+  'da conversa até aqui (inclua o que o resumo anterior já dizia; ponha a data DD/MM ao lado de ' +
+  'sintoma, urgência e pedido, e não descreva como atual o que veio de atendimento anterior). ' +
+  'Sem texto fora do JSON.';
+
+/** Motivo da transferência concluída pelo runtime porque o turno a anunciou ao paciente. */
+export const MOTIVO_HANDOFF_PROMETIDO =
+  'O assistente avisou o paciente que passaria a conversa para a equipe e não concluiu a transferência.';
 
 /**
  * Bloco de sistema RESIDENTE das tools de caso (spec 15 §5.2) — entra no prefixo
@@ -546,6 +563,29 @@ export function parseCheckpointText(text: string): CheckpointContent {
 }
 
 /**
+ * Aviso que acompanha o resumo acumulado do contato.
+ *
+ * O resumo é por CONTATO, acumula todos os atendimentos e nunca expira (o fechamento manda
+ * incluir o que o anterior dizia). Sem data nem aviso, o modelo o lia como a situação de
+ * hoje: em 28/11/2026 transferiu uma pergunta de preço com o motivo "sinal de urgência
+ * médica anterior" — a dor no peito era de 15/11. A data do checkpoint não basta sozinha:
+ * "Devolver ao automático" grava um checkpoint novo com o resumo acumulado inteiro.
+ */
+export const AVISO_RESUMO_E_HISTORICO =
+  'Isto é histórico do contato e pode juntar atendimentos de vários dias. Sintomas, urgências ' +
+  'e pedidos citados aqui só valem agora se aparecerem nas mensagens recentes abaixo (veja as ' +
+  'datas): não os trate, nem os use como motivo de transferência, como se fossem de hoje.';
+
+/** DD/MM no fuso da clínica (o mesmo do pacing). */
+function diaEMesDeBrasilia(data: Date): string {
+  return new Intl.DateTimeFormat('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    day: '2-digit',
+    month: '2-digit',
+  }).format(data);
+}
+
+/**
  * Blocos do ritual de abertura (pt-br: é a língua do agente), compartilhados entre
  * o turno inbound e o follow-up (F3-03) — checkpoint + resumo + estado do funil +
  * contexto curado. Só o CABEÇALHO e o RODAPÉ mudam entre os dois tipos de turno.
@@ -564,6 +604,7 @@ export function ritualBlocks(
       })
     : 'primeiro turno — sem checkpoint anterior';
   const summaryBlock = previous?.rolling_summary ? previous.rolling_summary : '—';
+  const dataDoRegistro = previous ? diaEMesDeBrasilia(new Date(previous.created_at)) : null;
   // slot previsto na F2-09, preenchido pela F2-10: estado do funil no ritual de
   // abertura — sem registro ainda, o lead está em "new" (default da 0008).
   const stateBlock = leadState
@@ -574,10 +615,15 @@ export function ritualBlocks(
       })
     : 'sem registro — o lead está em "new"';
   return [
-    '## Checkpoint anterior (compromissos, objeções, próxima ação)',
+    dataDoRegistro !== null
+      ? `## Checkpoint anterior (de ${dataDoRegistro}) — compromissos, objeções, próxima ação`
+      : '## Checkpoint anterior (compromissos, objeções, próxima ação)',
     checkpointBlock,
     '',
-    '## Resumo acumulado da conversa',
+    dataDoRegistro !== null
+      ? `## Resumo acumulado do contato (histórico, último registro em ${dataDoRegistro})`
+      : '## Resumo acumulado do contato',
+    ...(dataDoRegistro !== null ? [AVISO_RESUMO_E_HISTORICO] : []),
     summaryBlock,
     '',
     '## Estado do funil (lead_state)',
@@ -998,10 +1044,14 @@ export async function runAgentTurn(
   // aviso fixo ANTES (depois do handoff o gate `stop` barraria). Fora da janela o aviso é
   // vetado: a transferência acontece mesmo assim e o aviso fica agendado para a abertura.
   // Falha no aviso nunca impede a transferência — quem pediu gente tem de chegar à equipe.
-  if (
-    detectHumanHandoffRequest(inboundSignal) ||
-    (agentConfig !== null && matchesHandoffKeyword(inboundSignal, agentConfig.handoffKeywords))
-  ) {
+  //
+  // O fluxo (aviso fixo → transferência → aviso agendado se fora da janela) é compartilhado
+  // com a pergunta de preço, logo abaixo do opt-out.
+  const transferirComAvisoFixo = async (opts: {
+    aviso: (quem: Awaited<ReturnType<typeof expectativaDeAtendimento>>['quem']) => string;
+    reason: string;
+    inboxTitle?: string;
+  }): Promise<void> => {
     let reabreEm: Date | undefined;
     // "Quero falar com um atendente, para de me mandar mensagem": transfere, mas não manda
     // nada — na dúvida é STOP (F4-07).
@@ -1015,7 +1065,7 @@ export async function runAgentTurn(
           leadId,
           jobId: job.id,
           channelSessionId: input.channelSessionId,
-          body: mensagemDeFallbackDoVeto(quem),
+          body: opts.aviso(quem),
           fallback: true,
           optedOutThisTurn,
           crmDailyLimit: null,
@@ -1027,7 +1077,8 @@ export async function runAgentTurn(
         });
         if (aviso.status === 'vetoed' && aviso.code === 'outside_window') reabreEm = aviso.nextAllowedAt;
       } catch (err) {
-        runLog.warn('aviso antes da transferência pedida falhou (transfere mesmo assim)', {
+        runLog.warn('aviso antes da transferência determinística falhou (transfere mesmo assim)', {
+          reason: opts.reason,
           error: err instanceof Error ? err.name : 'unknown',
         });
       }
@@ -1035,11 +1086,13 @@ export async function runAgentTurn(
     await performHumanHandoff(
       pool,
       { tenantId, leadId, conversationId: input.conversationId },
-      { reason: 'requested_human', conversationSummary: buildHandoffSummary(previous), log: runLog },
+      {
+        reason: opts.reason,
+        conversationSummary: buildHandoffSummary(previous),
+        ...(opts.inboxTitle !== undefined ? { inboxTitle: opts.inboxTitle } : {}),
+        log: runLog,
+      },
     );
-    runLog.info('handoff humano acionado por pedido explícito do lead (detecção determinística)', {
-      kind: job.kind,
-    });
     if (reabreEm !== undefined && !optedOutThisTurn) {
       await agendarAvisoNaAbertura(pool, runLog, {
         tenantId,
@@ -1051,6 +1104,16 @@ export async function runAgentTurn(
         payload: job.payload,
       });
     }
+  };
+
+  if (
+    detectHumanHandoffRequest(inboundSignal) ||
+    (agentConfig !== null && matchesHandoffKeyword(inboundSignal, agentConfig.handoffKeywords))
+  ) {
+    await transferirComAvisoFixo({ aviso: mensagemDeFallbackDoVeto, reason: 'requested_human' });
+    runLog.info('handoff humano acionado por pedido explícito do lead (detecção determinística)', {
+      kind: job.kind,
+    });
     return; // sem modelo neste turno
   }
 
@@ -1075,6 +1138,27 @@ export async function runAgentTurn(
       kind: job.kind,
     });
     return; // bot silencia: sem modelo, sem envio neste turno
+  }
+
+  // PERGUNTA DE PREÇO (spec CEMED §4.3 e §11.1 item 4): a clínica nunca informa preço e
+  // transfere SEMPRE quem pergunta. Determinístico e antes do modelo — ver
+  // `guardrails/pergunta-de-preco.ts` para o caso de 28/11 que motivou. Só no turno de
+  // ENTRADA (o follow-up relê a mesma mensagem antiga) e com agente publicado; desliga com
+  // `ai_agents.config.price_question_gate.enabled = false`. Depois do opt-out: "quanto
+  // custa? para de me mandar mensagem" é STOP, não transferência.
+  if (
+    job.kind === 'inbound_turn' &&
+    agentConfig !== null &&
+    agentConfig.priceQuestionGate.enabled &&
+    detectarPerguntaDePreco(inboundSignal)
+  ) {
+    await transferirComAvisoFixo({
+      aviso: () => AVISO_DE_TRANSFERENCIA_POR_PRECO,
+      reason: MOTIVO_HANDOFF_PRECO,
+      inboxTitle: 'Paciente perguntou preço — informar o valor e seguir o atendimento',
+    });
+    runLog.info('pergunta de preço detectada — aviso fixo e transferência (sem modelo)', { kind: job.kind });
+    return; // sem modelo neste turno
   }
 
   // F3-07: compaction + flush pré-compaction. Quando o histórico cresce além do limiar,
@@ -1193,7 +1277,15 @@ export async function runAgentTurn(
   // ser tentado ANTES — e a tool recusa uma vez quando não foi.
   // `pedido` guarda o payload da chamada recusada (o motivo) para o runtime concluir a
   // transferência com ele se o modelo não a refizer — ver transferenciaPendente.
-  const avisoAoPaciente = { tentou: false, jaRecusou: false, transferiu: false, pedido: undefined as unknown };
+  // `prometeu`: o turno ENTREGOU um texto que anuncia a transferência (prometeTransferencia)
+  // — ela fica pendente e o runtime a conclui se o modelo não chamar a tool (bug 3).
+  const avisoAoPaciente = {
+    tentou: false,
+    jaRecusou: false,
+    prometeu: false,
+    transferiu: false,
+    pedido: undefined as unknown,
+  };
   // Aviso fixo devido ao paciente: um envio foi vetado por QUALIDADE e nada foi entregue
   // depois. O 1º veto manda o modelo reescrever; se em vez disso ele transfere, a trava
   // "avise antes" não segura quando já houve OUTRO envio entregue no turno — e a conversa ia
@@ -1705,7 +1797,12 @@ export async function runAgentTurn(
                   fallback.outcome.kind === 'already_sent' ||
                   fallback.outcome.kind === 'queued');
               if (fallback.status === 'sent') outcomes.push(fallback.outcome);
-              if (entregue) avisoAoPaciente.tentou = true;
+              if (entregue) {
+                avisoAoPaciente.tentou = true;
+                // O texto fixo diz "vou passar sua conversa agora para uma pessoa da nossa
+                // equipe": entregue, a transferência é devida mesmo que o modelo não a chame.
+                avisoAoPaciente.prometeu = true;
+              }
               return { fallback, entregue };
             };
             if (qualityVetoCount < MAX_VETOS_DE_QUALIDADE || qualityFallbackAttempted) {
@@ -1792,10 +1889,12 @@ export async function runAgentTurn(
               // O aviso só vale quando ENTREGUE (human-handoff.ts): envio vetado não libera
               // a transferência, senão o paciente fica sem mensagem e sem equipe avisada.
               avisoAoPaciente.tentou = true;
+              if (prometeTransferencia(body)) avisoAoPaciente.prometeu = true;
               avisoFixoPendente = undefined; // o paciente recebeu algo depois do veto
               return { ok: true, status: 'enviada', message_id: outcome.messageId };
             case 'queued':
               avisoAoPaciente.tentou = true; // aceita pelo canal: sairá quando a sessão voltar
+              if (prometeTransferencia(body)) avisoAoPaciente.prometeu = true;
               avisoFixoPendente = undefined;
               return {
                 ok: true,
@@ -2433,11 +2532,30 @@ export async function runAgentTurn(
   const responseMessages =
     fitaDoRun !== null && deps.knobs.prune !== undefined ? pruneToolResults(fitaDoRun, deps.knobs.prune) : fitaDoRun;
 
-  // Transferência recusada por falta de aviso e NÃO refeita pelo modelo: o runtime conclui
-  // (ver transferenciaPendente). O aviso do modelo já saiu a esta altura — ou, se foi vetado,
-  // o aviso fixo sai agora (antesDeTransferir) —, então a ordem continua certa.
+  // Transferência devida e NÃO feita pelo modelo: o runtime conclui (ver transferenciaPendente).
+  // Dois caminhos: a tool foi recusada por falta de aviso e o modelo não a refez, ou o turno
+  // entregou ao paciente um texto anunciando a transferência ("vou passar sua conversa para a
+  // equipe") sem chamar a tool (bug 3). O aviso já saiu a esta altura — ou, se foi vetado, o
+  // aviso fixo sai agora (antesDeTransferir) —, então a ordem continua certa.
   // A 2ª chamada nunca é recusada, e o payload já passou pela validação na 1ª.
   if (transferenciaPendente(avisoAoPaciente)) {
+    const pelaPromessa = !avisoAoPaciente.jaRecusou;
+    // Falhar aqui deixa o paciente com uma promessa que ninguém cumpre. Antes isto ia para
+    // `noteRunError`, lido ANTES deste ponto — o erro se perdia em silêncio. Agora a equipe
+    // é avisada na Central de que há um paciente esperando.
+    const naoConcluiu = async (detalhe: string): Promise<void> => {
+      runLog.error('handoff pendente NÃO concluído pelo runtime — equipe avisada na Central', {
+        pela_promessa: pelaPromessa,
+        detalhe,
+      });
+      try {
+        await alertarTransferenciaNaoConcluida(pool, { tenantId, leadId });
+      } catch (alertErr) {
+        runLog.error('falha ao abrir aviso de transferência não concluída (segue)', {
+          error: alertErr instanceof Error ? alertErr.name : 'unknown',
+        });
+      }
+    };
     try {
       const res = await applyRequestHumanHandoff(
         pool,
@@ -2448,17 +2566,21 @@ export async function runAgentTurn(
           aviso: avisoAoPaciente,
           antesDeTransferir: avisoAntesDaTransferencia,
         },
-        avisoAoPaciente.pedido ?? {},
+        avisoAoPaciente.pedido ?? (pelaPromessa ? { reason: MOTIVO_HANDOFF_PROMETIDO } : {}),
       );
       if (res.ok) {
         avisoAoPaciente.transferiu = true;
         await agendarSeTransferiuCalado();
-        runLog.warn('handoff concluído pelo runtime: o modelo avisou o paciente mas não refez a transferência');
+        runLog.warn(
+          pelaPromessa
+            ? 'handoff concluído pelo runtime: o turno anunciou a transferência ao paciente e o modelo não a chamou'
+            : 'handoff concluído pelo runtime: o modelo avisou o paciente mas não refez a transferência',
+        );
       } else {
-        noteRunError(new Error(`handoff pendente não concluído pelo runtime (${res.error.code})`));
+        await naoConcluiu(res.error.code);
       }
     } catch (err) {
-      noteRunError(err instanceof Error ? err : new Error(String(err)));
+      await naoConcluiu(err instanceof Error ? err.name : 'unknown');
     }
   }
 
