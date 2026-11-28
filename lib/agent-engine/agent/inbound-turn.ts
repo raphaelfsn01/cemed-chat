@@ -128,6 +128,11 @@ import { decidePromise } from '../guardrails/promise/engine';
 import { loadPromiseTable } from '../guardrails/promise/table';
 import { classifyPromise } from '../guardrails/promise/semantic';
 import { expectativaDeAtendimento } from '@/lib/escalacao/disponibilidade';
+import {
+  AVISO_DE_TRANSFERENCIA_POR_PRECO,
+  MOTIVO_HANDOFF_PRECO,
+  detectarPerguntaDePreco,
+} from '../guardrails/pergunta-de-preco';
 import { diffCheckpoint } from '@/lib/leads/checkpoint-diff';
 import { emitAgentActivityForContact } from '@/lib/leads/agent-activity';
 import { resolveActiveLeadForContact, type LeadCandidate } from '@/lib/leads/active-lead';
@@ -998,10 +1003,15 @@ export async function runAgentTurn(
   // aviso fixo ANTES (depois do handoff o gate `stop` barraria). Fora da janela o aviso é
   // vetado: a transferência acontece mesmo assim e o aviso fica agendado para a abertura.
   // Falha no aviso nunca impede a transferência — quem pediu gente tem de chegar à equipe.
-  if (
-    detectHumanHandoffRequest(inboundSignal) ||
-    (agentConfig !== null && matchesHandoffKeyword(inboundSignal, agentConfig.handoffKeywords))
-  ) {
+  // Transferência DETERMINÍSTICA com aviso fixo antes — compartilhada pelo pedido de atendente
+  // e pela pergunta de preço. O aviso sai ANTES (depois do handoff o gate `stop` barraria);
+  // fora da janela ele é vetado, a transferência acontece mesmo assim e o aviso fica agendado
+  // para a abertura. Falha no aviso nunca impede a transferência.
+  const transferirComAvisoFixo = async (opts: {
+    aviso: (quem: Awaited<ReturnType<typeof expectativaDeAtendimento>>['quem']) => string;
+    reason: string;
+    inboxTitle?: string;
+  }): Promise<void> => {
     let reabreEm: Date | undefined;
     // "Quero falar com um atendente, para de me mandar mensagem": transfere, mas não manda
     // nada — na dúvida é STOP (F4-07).
@@ -1015,7 +1025,7 @@ export async function runAgentTurn(
           leadId,
           jobId: job.id,
           channelSessionId: input.channelSessionId,
-          body: mensagemDeFallbackDoVeto(quem),
+          body: opts.aviso(quem),
           fallback: true,
           optedOutThisTurn,
           crmDailyLimit: null,
@@ -1027,7 +1037,8 @@ export async function runAgentTurn(
         });
         if (aviso.status === 'vetoed' && aviso.code === 'outside_window') reabreEm = aviso.nextAllowedAt;
       } catch (err) {
-        runLog.warn('aviso antes da transferência pedida falhou (transfere mesmo assim)', {
+        runLog.warn('aviso antes da transferência determinística falhou (transfere mesmo assim)', {
+          reason: opts.reason,
           error: err instanceof Error ? err.name : 'unknown',
         });
       }
@@ -1035,11 +1046,13 @@ export async function runAgentTurn(
     await performHumanHandoff(
       pool,
       { tenantId, leadId, conversationId: input.conversationId },
-      { reason: 'requested_human', conversationSummary: buildHandoffSummary(previous), log: runLog },
+      {
+        reason: opts.reason,
+        conversationSummary: buildHandoffSummary(previous),
+        ...(opts.inboxTitle !== undefined ? { inboxTitle: opts.inboxTitle } : {}),
+        log: runLog,
+      },
     );
-    runLog.info('handoff humano acionado por pedido explícito do lead (detecção determinística)', {
-      kind: job.kind,
-    });
     if (reabreEm !== undefined && !optedOutThisTurn) {
       await agendarAvisoNaAbertura(pool, runLog, {
         tenantId,
@@ -1051,6 +1064,16 @@ export async function runAgentTurn(
         payload: job.payload,
       });
     }
+  };
+
+  if (
+    detectHumanHandoffRequest(inboundSignal) ||
+    (agentConfig !== null && matchesHandoffKeyword(inboundSignal, agentConfig.handoffKeywords))
+  ) {
+    await transferirComAvisoFixo({ aviso: mensagemDeFallbackDoVeto, reason: 'requested_human' });
+    runLog.info('handoff humano acionado por pedido explícito do lead (detecção determinística)', {
+      kind: job.kind,
+    });
     return; // sem modelo neste turno
   }
 
@@ -1075,6 +1098,27 @@ export async function runAgentTurn(
       kind: job.kind,
     });
     return; // bot silencia: sem modelo, sem envio neste turno
+  }
+
+  // PERGUNTA DE PREÇO (spec CEMED §4.3 e §11.1 item 4): a clínica nunca informa preço e
+  // transfere SEMPRE quem pergunta. Determinístico e antes do modelo — ver
+  // `guardrails/pergunta-de-preco.ts` para o caso de 28/11 que motivou. Só no turno de
+  // ENTRADA (o follow-up relê a mesma mensagem antiga) e com agente publicado; desliga com
+  // `ai_agents.config.price_question_gate.enabled = false`. Depois do opt-out: "quanto
+  // custa? para de me mandar mensagem" é STOP, não transferência.
+  if (
+    job.kind === 'inbound_turn' &&
+    agentConfig !== null &&
+    agentConfig.priceQuestionGate.enabled &&
+    detectarPerguntaDePreco(inboundSignal)
+  ) {
+    await transferirComAvisoFixo({
+      aviso: () => AVISO_DE_TRANSFERENCIA_POR_PRECO,
+      reason: MOTIVO_HANDOFF_PRECO,
+      inboxTitle: 'Paciente perguntou preço — informar o valor e seguir o atendimento',
+    });
+    runLog.info('pergunta de preço detectada — aviso fixo e transferência (sem modelo)', { kind: job.kind });
+    return; // sem modelo neste turno
   }
 
   // F3-07: compaction + flush pré-compaction. Quando o histórico cresce além do limiar,

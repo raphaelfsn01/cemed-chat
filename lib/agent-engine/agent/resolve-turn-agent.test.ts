@@ -28,6 +28,7 @@ function fakeConfig(agentId: string): PublishedAgentConfig {
     ragTopK: 5,
     ragSimilarityThreshold: 0.72,
     emergencyGate: { enabled: false, clinicalMessage: null, selfHarmMessage: null },
+    priceQuestionGate: { enabled: false },
     versionCreatedBy: null,
     agentCreatedBy: null,
   };

@@ -56,6 +56,12 @@ export interface PublishedAgentConfig {
     clinicalMessage: string | null;
     selfHarmMessage: string | null;
   };
+  /**
+   * Transferência determinística na pergunta de preço (`ai_agents.config.price_question_gate`),
+   * spec CEMED §4.3/§11.1. LIGADA por default (decisão do Raphael, 28/11/2026); desliga só com
+   * `enabled: false` explícito. Detector e texto em `guardrails/pergunta-de-preco.ts`.
+   */
+  priceQuestionGate: { enabled: boolean };
   /** criadores (p/ mint do token efêmero de audit — padrão do runtime nativo). */
   versionCreatedBy: string | null;
   agentCreatedBy: string | null;
@@ -114,6 +120,7 @@ function mapAgentConfigRow(r: Row): PublishedAgentConfig {
     rag_top_k?: unknown;
     rag_similarity_threshold?: unknown;
     medical_emergency_gate?: unknown;
+    price_question_gate?: unknown;
   };
   const ragTopK =
     typeof cfg.rag_top_k === 'number' && Number.isInteger(cfg.rag_top_k) && cfg.rag_top_k >= 1 && cfg.rag_top_k <= 20
@@ -158,6 +165,13 @@ function mapAgentConfigRow(r: Row): PublishedAgentConfig {
       enabled: emg.enabled !== false,
       clinicalMessage: textoOuNull(emg.clinical_message),
       selfHarmMessage: textoOuNull(emg.self_harm_message),
+    },
+    priceQuestionGate: {
+      enabled: !(
+        typeof cfg.price_question_gate === 'object' &&
+        cfg.price_question_gate !== null &&
+        (cfg.price_question_gate as { enabled?: unknown }).enabled === false
+      ),
     },
     versionCreatedBy: r.version_created_by,
     agentCreatedBy: r.agent_created_by,
