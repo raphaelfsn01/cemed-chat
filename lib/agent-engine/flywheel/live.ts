@@ -20,6 +20,13 @@ import { aggregateFollowupOutcomes, type FlowOutcomeStat } from '../../followup/
 // "is not a valid model ID" (produção, 15/11 a 28/11/2026). E o `default_model` da org
 // também não serve de fallback: pode não estar setado (self-host configurado pela tela)
 // ou ser o modelo caro.
+//
+// Duas consequências conscientes: (1) a credencial é a mais recente ativa do provider,
+// não a fixada na versão do agente — `llm_calls` não guarda qual foi; com uma só por
+// provider (produção do CEMED) é a mesma; (2) o juiz é o mesmo modelo que escreveu o
+// turno. A dimensão julgada (fato do transcript ausente nas notas) é objetiva, e o
+// `option_order` segue mitigando position bias; separar família fica como decisão de
+// produto, não de código.
 const DIMENSION = 'memory_hygiene';
 const DATASET = 'live';
 
@@ -145,6 +152,9 @@ export interface FlywheelRunResult {
    *  (via os turnos coletados). Fecha o loop: o flywheel passa a enxergar
    *  quais fluxos convertem, não só a higiene de memória do turno. */
   followupOutcomes: Array<{ organization_id: string; stats: FlowOutcomeStat[] }>;
+  /** Turnos que não puderam ser julgados (provider sem credencial, modelo fora de
+   *  enabled_models, saída sem JSON...). Não derrubam a rodada: ver o loop. */
+  failed: number;
 }
 
 export async function runFlywheelOnce(
@@ -159,83 +169,99 @@ export async function runFlywheelOnce(
   log.info('flywheel: turnos reais coletados', { run_id: runId, turns: turns.length });
   let judged = 0;
   let proposals = 0;
+  let failed = 0;
 
+  // Cada turno traz o próprio provider+modelo, então a falha também é do turno: um
+  // provider que perdeu a credencial não pode derrubar a rodada inteira — a coleta pega
+  // sempre os mais recentes, e o mesmo turno ruim faria TODA rodada falhar até sair da
+  // janela (o padrão "falha a cada 6h" que este módulo já teve).
   for (const turn of turns) {
-    const material = await buildMaterial(pool, turn);
-    const optionOrder = parseInt(turn.job_id.slice(0, 8), 16) % 2 === 0 ? 'yes_first' : 'no_first';
+    try {
+      const material = await buildMaterial(pool, turn);
+      const optionOrder = parseInt(turn.job_id.slice(0, 8), 16) % 2 === 0 ? 'yes_first' : 'no_first';
 
-    const judgedCall = await runModelCall(
-      pool,
-      llmCfg,
-      {
-        tenantId: turn.organization_id,
-        leadId: turn.contact_id,
-        jobId: turn.job_id,
-        purpose: 'flywheel_judge',
-        model: turn.model,
-        llmOverride: { provider: turn.provider },
-        messages: [{ role: 'user', content: judgePrompt(material, optionOrder) }],
-      },
-      deps,
-    );
-    const verdict = parseJson<{ verdict: string; missing_facts?: string[] }>(judgedCall.result.text);
-    const verdictValue = ['yes', 'no', 'unknown'].includes(verdict.verdict) ? verdict.verdict : 'unknown';
-
-    const { rowCount } = await pool.query(
-      `insert into flywheel_judge_verdicts
-         (organization_id, dataset, trace_id, dimension, verdict, option_order, judge_family, model, provenance, run_id)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       on conflict (dataset, trace_id, dimension) do nothing`,
-      [
-        turn.organization_id,
-        DATASET,
-        turn.job_id,
-        DIMENSION,
-        verdictValue,
-        optionOrder,
-        familiaDoJuiz(turn),
-        turn.model,
-        JSON.stringify({ source: 'live_turn', job_id: turn.job_id, contact_id: turn.contact_id }),
-        runId,
-      ],
-    );
-    const inserted = (rowCount ?? 0) > 0;
-    if (inserted) judged += 1;
-    log.info('flywheel: veredito gravado', { job_id: turn.job_id, verdict: verdictValue, inserted });
-
-    if (verdictValue === 'no' && inserted) {
-      const distilled = await runModelCall(
+      const judgedCall = await runModelCall(
         pool,
         llmCfg,
         {
           tenantId: turn.organization_id,
           leadId: turn.contact_id,
           jobId: turn.job_id,
-          purpose: 'flywheel_distiller',
+          purpose: 'flywheel_judge',
           model: turn.model,
           llmOverride: { provider: turn.provider },
-          messages: [{ role: 'user', content: distillerPrompt(verdict.missing_facts ?? []) }],
+          messages: [{ role: 'user', content: judgePrompt(material, optionOrder) }],
         },
         deps,
       );
-      const proposal = parseJson<{ content: string; scope?: string }>(distilled.result.text);
-      const isOrg = proposal.scope?.toLowerCase().trim() === 'org';
-      await pool.query(
-        `insert into flywheel_distiller_proposals
-           (organization_id, run_id, dataset, type, target, content, evidence)
-         values ($1,$2,$3,$4,$5,$6,$7)`,
+      const verdict = parseJson<{ verdict: string; missing_facts?: string[] }>(judgedCall.result.text);
+      const verdictValue = ['yes', 'no', 'unknown'].includes(verdict.verdict) ? verdict.verdict : 'unknown';
+
+      const { rowCount } = await pool.query(
+        `insert into flywheel_judge_verdicts
+           (organization_id, dataset, trace_id, dimension, verdict, option_order, judge_family, model, provenance, run_id)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         on conflict (dataset, trace_id, dimension) do nothing`,
         [
           turn.organization_id,
-          runId,
           DATASET,
-          isOrg ? 'org_memory_entry' : 'playbook_bullet',
-          isOrg ? 'org' : 'tenant',
-          proposal.content,
-          JSON.stringify({ trace_ids: [turn.job_id], dimension: DIMENSION, verdict_run_id: runId }),
+          turn.job_id,
+          DIMENSION,
+          verdictValue,
+          optionOrder,
+          familiaDoJuiz(turn),
+          turn.model,
+          JSON.stringify({ source: 'live_turn', job_id: turn.job_id, contact_id: turn.contact_id }),
+          runId,
         ],
       );
-      proposals += 1;
-      log.info('flywheel: proposta do distiller gravada (gate humano pendente)', { job_id: turn.job_id });
+      const inserted = (rowCount ?? 0) > 0;
+      if (inserted) judged += 1;
+      log.info('flywheel: veredito gravado', { job_id: turn.job_id, verdict: verdictValue, inserted });
+
+      if (verdictValue === 'no' && inserted) {
+        const distilled = await runModelCall(
+          pool,
+          llmCfg,
+          {
+            tenantId: turn.organization_id,
+            leadId: turn.contact_id,
+            jobId: turn.job_id,
+            purpose: 'flywheel_distiller',
+            model: turn.model,
+            llmOverride: { provider: turn.provider },
+            messages: [{ role: 'user', content: distillerPrompt(verdict.missing_facts ?? []) }],
+          },
+          deps,
+        );
+        const proposal = parseJson<{ content: string; scope?: string }>(distilled.result.text);
+        const isOrg = proposal.scope?.toLowerCase().trim() === 'org';
+        await pool.query(
+          `insert into flywheel_distiller_proposals
+             (organization_id, run_id, dataset, type, target, content, evidence)
+           values ($1,$2,$3,$4,$5,$6,$7)`,
+          [
+            turn.organization_id,
+            runId,
+            DATASET,
+            isOrg ? 'org_memory_entry' : 'playbook_bullet',
+            isOrg ? 'org' : 'tenant',
+            proposal.content,
+            JSON.stringify({ trace_ids: [turn.job_id], dimension: DIMENSION, verdict_run_id: runId }),
+          ],
+        );
+        proposals += 1;
+        log.info('flywheel: proposta do distiller gravada (gate humano pendente)', { job_id: turn.job_id });
+      }
+    } catch (err) {
+      failed += 1;
+      log.warn('flywheel: turno não julgado — segue para o próximo', {
+        run_id: runId,
+        job_id: turn.job_id,
+        provider: turn.provider,
+        model: turn.model,
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      });
     }
   }
   // Task 8.2 — o sinal (followup_enrollments.outcome) já existe (Ondas 4/5);
@@ -254,7 +280,7 @@ export async function runFlywheelOnce(
     log.info('flywheel: outcomes de follow-up por fluxo', { run_id: runId, organization_id: orgId, stats });
   }
 
-  return { runId, judged, proposals, followupOutcomes };
+  return { runId, judged, proposals, followupOutcomes, failed };
 }
 
 /** Loop agendado do flywheel (4B) — intervalo por knob; erro nunca derruba o worker. */
