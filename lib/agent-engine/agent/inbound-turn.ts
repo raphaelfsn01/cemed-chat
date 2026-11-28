@@ -1299,7 +1299,9 @@ export async function runAgentTurn(
   // código. Zera quando outro envio TERMINA entregue depois do veto, ou quando o fallback já
   // foi tentado. Limites conhecidos: dois envios no mesmo passo terminam em ordem não
   // garantida (um entregue que termine depois zera a pendência do vetado); e só veto de
-  // QUALIDADE cria pendência — janela, spinning, vocabulário interno e caso não.
+  // QUALIDADE cria pendência — janela, spinning, vocabulário interno e caso não. O spinning
+  // tem caminho próprio: barrando um ANÚNCIO de transferência, o código manda o aviso fixo
+  // na hora (ver o bloco do spinning no send_message).
   let avisoFixoPendente: (() => Promise<void>) | undefined;
   const enviarAvisoFixoPendente = async (): Promise<void> => {
     const enviar = avisoFixoPendente;
@@ -1768,48 +1770,79 @@ export async function runAgentTurn(
               }),
             );
           }
+          // O envio do fallback fixo de transferência ("Vou passar sua conversa agora para uma
+          // pessoa da nossa equipe"), por esta tentativa: usado no veto de qualidade (abaixo) e
+          // quando o spinning barra um anúncio de transferência.
+          const enviarFallbackDoVeto = async () => {
+            qualityFallbackAttempted = true;
+            const { quem } = await expectativaDeAtendimento(pool, tenantId, clock());
+            // Cadeia SEM classificador semântico e SEM vocabulário interno (o texto fixo não
+            // pode ser vetado pelo gate que causou o problema), sem casos. stop, lgpd e
+            // pacing continuam valendo: opt-out é irrevogável.
+            const fallback = await comTrilha(
+              runBeforeSend({
+                attempt: proximaTentativa(),
+                ...beforeSendArgs,
+                body: mensagemDeFallbackDoVeto(quem),
+                fallback: true,
+                classifyPromiseSemantic: undefined,
+                enforceInternalVocabulary: false,
+                enforceClinicalLimits: false,
+                casesEnabled: false,
+                hasOpenCase: false,
+                openedCaseThisTurn: false,
+              }),
+            );
+            const entregue =
+              fallback.status === 'sent' &&
+              (fallback.outcome.kind === 'sent' ||
+                fallback.outcome.kind === 'already_sent' ||
+                fallback.outcome.kind === 'queued');
+            if (fallback.status === 'sent') outcomes.push(fallback.outcome);
+            if (entregue) {
+              avisoAoPaciente.tentou = true;
+              // O texto fixo diz "vou passar sua conversa agora para uma pessoa da nossa
+              // equipe": entregue, a transferência é devida mesmo que o modelo não a chame.
+              avisoAoPaciente.prometeu = true;
+            }
+            return { fallback, entregue };
+          };
+          // ANÚNCIO DE TRANSFERÊNCIA BARRADO PELO SPINNING (prova de 28/11 20h22 BRT): o modelo
+          // avisou "vou passar sua conversa para a equipe" com a mesma frase de avisos a outros
+          // pacientes, o `mass_identical` barrou, e o paciente foi transferido tendo lido só
+          // "Entendido, Andrea!" (que, entregue, já contava como aviso). Reescrever não é o
+          // caminho: o aviso de transferência é sempre parecido. O código manda o aviso fixo —
+          // que fura só o spinning — e a transferência fica devida (prometeu) mesmo que o
+          // modelo não a chame. Uma vez por turno, como o fallback do veto de qualidade.
+          if (
+            chain.status === 'vetoed' &&
+            chain.gate === 'spinning' &&
+            !qualityFallbackAttempted &&
+            prometeTransferencia(body)
+          ) {
+            avisoFixoPendente = undefined;
+            const { fallback, entregue } = await enviarFallbackDoVeto();
+            if (entregue) {
+              runLog.warn('aviso de transferência do modelo barrado pelo spinning — aviso fixo enviado pelo código');
+              return {
+                ok: true,
+                status: 'aviso_automatico_enviado',
+                message:
+                  'seu aviso repetia mensagens enviadas a outros pacientes e foi barrado; o sistema enviou ao ' +
+                  'paciente o aviso fixo de transferência. Chame request_human_handoff agora e encerre o turno.',
+              };
+            }
+            runLog.warn('aviso fixo depois do veto do spinning não entregue', {
+              gate: fallback.status === 'vetoed' ? fallback.gate : 'canal',
+              code: fallback.status === 'vetoed' ? fallback.code : fallback.outcome.kind,
+            });
+          }
           if (chain.status === 'vetoed' && CODIGOS_DE_VETO_DE_QUALIDADE.has(chain.code)) {
             // Veto de QUALIDADE (promessa): o caminho é reescrever, não transferir. Sem esta
             // instrução o modelo transferia, o handoff silenciava o bot e o paciente ficava
             // sem resposta (teste real de 30/10). 1º veto: reescreva UMA vez. 2º: o CÓDIGO
             // envia o fallback fixo — nunca o modelo, que já falhou duas vezes.
             qualityVetoCount += 1;
-            // O envio do fallback fixo, por esta tentativa: usado no 2º veto (abaixo) e, se o
-            // modelo transferir sem reescrever, logo antes da transferência.
-            const enviarFallbackDoVeto = async () => {
-              qualityFallbackAttempted = true;
-              const { quem } = await expectativaDeAtendimento(pool, tenantId, clock());
-              // Cadeia SEM classificador semântico e SEM vocabulário interno (o texto fixo não
-              // pode ser vetado pelo gate que causou o problema), sem casos. stop, lgpd e
-              // pacing continuam valendo: opt-out é irrevogável.
-              const fallback = await comTrilha(
-                runBeforeSend({
-                  attempt: proximaTentativa(),
-                  ...beforeSendArgs,
-                  body: mensagemDeFallbackDoVeto(quem),
-                  fallback: true,
-                  classifyPromiseSemantic: undefined,
-                  enforceInternalVocabulary: false,
-                  enforceClinicalLimits: false,
-                  casesEnabled: false,
-                  hasOpenCase: false,
-                  openedCaseThisTurn: false,
-                }),
-              );
-              const entregue =
-                fallback.status === 'sent' &&
-                (fallback.outcome.kind === 'sent' ||
-                  fallback.outcome.kind === 'already_sent' ||
-                  fallback.outcome.kind === 'queued');
-              if (fallback.status === 'sent') outcomes.push(fallback.outcome);
-              if (entregue) {
-                avisoAoPaciente.tentou = true;
-                // O texto fixo diz "vou passar sua conversa agora para uma pessoa da nossa
-                // equipe": entregue, a transferência é devida mesmo que o modelo não a chame.
-                avisoAoPaciente.prometeu = true;
-              }
-              return { fallback, entregue };
-            };
             if (qualityVetoCount < MAX_VETOS_DE_QUALIDADE || qualityFallbackAttempted) {
               if (!qualityFallbackAttempted) {
                 avisoFixoPendente = async () => {
@@ -2520,29 +2553,16 @@ export async function runAgentTurn(
     }
   }
 
-  if (runError !== null) {
-    throw runError; // job falha → retry da fila; o ledger segura duplicata de envio
-  }
-  if (outcomes.some((o) => o.kind === 'failed')) {
-    // ponytail: retry re-roda o run inteiro (LLM incluso); seq N re-encontra a
-    // linha do ledger — 'accepted' pula, 'failed' rotaciona a key (F2-06).
-    throw new Error('envio marcado como failed pelo CRM — run re-tentado pela fila');
-  }
-
-  // F3-10: poda os tool results antigos da fita do run ANTES de reenviá-los no fechamento
-  // (é onde a fita inteira é re-serializada num prompt) — o conteúdo durável já foi para
-  // lead_notes pelo flush (F3-07), então o stub não perde nada recuperável. Opera SÓ no
-  // sufixo por-lead, nunca no prefixo estável (regra de cache 15).
-  const fitaDoRun = turn?.result.response.messages ?? null;
-  const responseMessages =
-    fitaDoRun !== null && deps.knobs.prune !== undefined ? pruneToolResults(fitaDoRun, deps.knobs.prune) : fitaDoRun;
-
   // Transferência devida e NÃO feita pelo modelo: o runtime conclui (ver transferenciaPendente).
   // Dois caminhos: a tool foi recusada por falta de aviso e o modelo não a refez, ou o turno
   // entregou ao paciente um texto anunciando a transferência ("vou passar sua conversa para a
   // equipe") sem chamar a tool (bug 3). O aviso já saiu a esta altura — ou, se foi vetado, o
   // aviso fixo sai agora (antesDeTransferir) —, então a ordem continua certa.
   // A 2ª chamada nunca é recusada, e o payload já passou pela validação na 1ª.
+  // ANTES dos `throw` abaixo: um erro de tool ou um envio `failed` depois do aviso fazia o
+  // job lançar sem transferir — o paciente lia "vou passar sua conversa" e, esgotadas as
+  // tentativas, ninguém era acionado. Transferido aqui, o retry encontra a conversa com a
+  // equipe e não roda o modelo de novo.
   if (transferenciaPendente(avisoAoPaciente)) {
     const pelaPromessa = !avisoAoPaciente.jaRecusou;
     // Falhar aqui deixa o paciente com uma promessa que ninguém cumpre. Antes isto ia para
@@ -2588,6 +2608,23 @@ export async function runAgentTurn(
       await naoConcluiu(err instanceof Error ? err.name : 'unknown');
     }
   }
+
+  if (runError !== null) {
+    throw runError; // job falha → retry da fila; o ledger segura duplicata de envio
+  }
+  if (outcomes.some((o) => o.kind === 'failed')) {
+    // ponytail: retry re-roda o run inteiro (LLM incluso); seq N re-encontra a
+    // linha do ledger — 'accepted' pula, 'failed' rotaciona a key (F2-06).
+    throw new Error('envio marcado como failed pelo CRM — run re-tentado pela fila');
+  }
+
+  // F3-10: poda os tool results antigos da fita do run ANTES de reenviá-los no fechamento
+  // (é onde a fita inteira é re-serializada num prompt) — o conteúdo durável já foi para
+  // lead_notes pelo flush (F3-07), então o stub não perde nada recuperável. Opera SÓ no
+  // sufixo por-lead, nunca no prefixo estável (regra de cache 15).
+  const fitaDoRun = turn?.result.response.messages ?? null;
+  const responseMessages =
+    fitaDoRun !== null && deps.knobs.prune !== undefined ? pruneToolResults(fitaDoRun, deps.knobs.prune) : fitaDoRun;
 
   // Fechamento imposto pelo runtime: 2ª chamada, mesma conversa, só o checkpoint.
   // Até 2 tentativas AQUI; esgotou, o turno conclui sem checkpoint novo — ver
