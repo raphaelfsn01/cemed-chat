@@ -253,7 +253,7 @@ export async function devolverAtendimentoAoAgente(
  *
  * Escolhido em vez de uma tabela nova porque `lead_checkpoints` já É o lugar onde
  * o agente busca contexto na abertura de TODO turno (`latestCheckpoint` →
- * `ritualBlocks` → bloco "Resumo acumulado da conversa"). Criar uma superfície
+ * `ritualBlocks` → bloco "Resumo acumulado do contato"). Criar uma superfície
  * paralela exigiria um leitor novo no motor, e uma peça que só o autor sabe
  * consultar é ilha — a doutrina do sistema vivo é exatamente contra isso.
  *

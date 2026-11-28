@@ -369,7 +369,9 @@ export const CHECKPOINT_INSTRUCTION =
   'Feche o turno AGORA. Responda SOMENTE com um JSON válido no formato ' +
   '{"commitments": string[], "objections": string[], "next_action": string|null, "rolling_summary": string} ' +
   '— compromissos assumidos, objeções do lead, próxima ação e o resumo acumulado ' +
-  'da conversa até aqui (inclua o que o resumo anterior já dizia). Sem texto fora do JSON.';
+  'da conversa até aqui (inclua o que o resumo anterior já dizia; ponha a data DD/MM ao lado de ' +
+  'sintoma, urgência e pedido, e não descreva como atual o que veio de atendimento anterior). ' +
+  'Sem texto fora do JSON.';
 
 /**
  * Bloco de sistema RESIDENTE das tools de caso (spec 15 §5.2) — entra no prefixo
@@ -556,6 +558,29 @@ export function parseCheckpointText(text: string): CheckpointContent {
 }
 
 /**
+ * Aviso que acompanha o resumo acumulado do contato.
+ *
+ * O resumo é por CONTATO, acumula todos os atendimentos e nunca expira (o fechamento manda
+ * incluir o que o anterior dizia). Sem data nem aviso, o modelo o lia como a situação de
+ * hoje: em 28/11/2026 transferiu uma pergunta de preço com o motivo "sinal de urgência
+ * médica anterior" — a dor no peito era de 15/11. A data do checkpoint não basta sozinha:
+ * "Devolver ao automático" grava um checkpoint novo com o resumo acumulado inteiro.
+ */
+export const AVISO_RESUMO_E_HISTORICO =
+  'Isto é histórico do contato e pode juntar atendimentos de vários dias. Sintomas, urgências ' +
+  'e pedidos citados aqui só valem agora se aparecerem nas mensagens recentes abaixo (veja as ' +
+  'datas): não os trate, nem os use como motivo de transferência, como se fossem de hoje.';
+
+/** DD/MM no fuso da clínica (o mesmo do pacing). */
+function diaEMesDeBrasilia(data: Date): string {
+  return new Intl.DateTimeFormat('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    day: '2-digit',
+    month: '2-digit',
+  }).format(data);
+}
+
+/**
  * Blocos do ritual de abertura (pt-br: é a língua do agente), compartilhados entre
  * o turno inbound e o follow-up (F3-03) — checkpoint + resumo + estado do funil +
  * contexto curado. Só o CABEÇALHO e o RODAPÉ mudam entre os dois tipos de turno.
@@ -574,6 +599,7 @@ export function ritualBlocks(
       })
     : 'primeiro turno — sem checkpoint anterior';
   const summaryBlock = previous?.rolling_summary ? previous.rolling_summary : '—';
+  const dataDoRegistro = previous ? diaEMesDeBrasilia(new Date(previous.created_at)) : null;
   // slot previsto na F2-09, preenchido pela F2-10: estado do funil no ritual de
   // abertura — sem registro ainda, o lead está em "new" (default da 0008).
   const stateBlock = leadState
@@ -584,10 +610,15 @@ export function ritualBlocks(
       })
     : 'sem registro — o lead está em "new"';
   return [
-    '## Checkpoint anterior (compromissos, objeções, próxima ação)',
+    dataDoRegistro !== null
+      ? `## Checkpoint anterior (de ${dataDoRegistro}) — compromissos, objeções, próxima ação`
+      : '## Checkpoint anterior (compromissos, objeções, próxima ação)',
     checkpointBlock,
     '',
-    '## Resumo acumulado da conversa',
+    dataDoRegistro !== null
+      ? `## Resumo acumulado do contato (histórico, último registro em ${dataDoRegistro})`
+      : '## Resumo acumulado do contato',
+    ...(dataDoRegistro !== null ? [AVISO_RESUMO_E_HISTORICO] : []),
     summaryBlock,
     '',
     '## Estado do funil (lead_state)',
