@@ -243,7 +243,11 @@ consequência natural de trabalho em branches paralelas, mas ilustra a regra:
 5. **Backup do banco (auditoria 2026-10-21, A1)** — o Supabase Free não faz backup. Os
    scripts existem (`scripts/backup/`: diário cifrado para o R2, teste trimestral, restore
    de desastre ensaiado num Supabase local) e o runbook é `docs/runbooks/backup-e-restauracao.md`.
-   **Até a instalação na VPS (cron + chave + `backup.env`) o RPO segue infinito.**
+   ✅ **Instalado na VPS em 2026-10-22**: cron diário (`# cemed-backup`), conjuntos em
+   `daily/` e `monthly/` no R2, alerta no healthchecks.io; o restore-test de 22/10 deu
+   0 divergências. RPO ≤ 24h. **Em aberto:** o restore trimestral (próximo até ~20/01/2027)
+   e o `hostgator-setup-kit/backup.sh` delegar ao script novo (o `update.sh` ainda gera o
+   dump antigo, em claro, no disco da VPS).
 6. **`lib/agent-engine/agent/inbound-turn.ts` com 1789 linhas** — 2,4× o segundo maior arquivo
    de lógica (`AgentForm.tsx`, 746), e é o hot path do produto. Cresceu ~200 linhas desde a
    primeira medição desta auditoria.

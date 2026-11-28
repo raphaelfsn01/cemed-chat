@@ -236,9 +236,11 @@ operar a produção, valem estes fatos (levantados em 2026-10-20):
 - **Backup do banco: externo e cifrado** (`scripts/backup/`, runbook
   `docs/runbooks/backup-e-restauracao.md`): diário para o R2 com age, alerta no
   healthchecks.io, teste de restauração trimestral. A chave privada **não** fica
-  na VPS. Instalação na VPS (apt `age`, chave, `backup.env`, cron) só por etapa,
-  com OK do Raphael. Até o cron rodar, o RPO segue infinito: o Supabase Free não
-  faz backup.
+  na VPS. **Instalado em 2026-10-22** (cron `# cemed-backup`, 03:15/04:15 BRT;
+  `daily/` + `monthly/` no R2; restore-test de 22/10 com 0 divergências): RPO ≤ 24h.
+  O Supabase Free não faz backup, então este é o único. Mexer na instalação
+  (chave, `backup.env`, cron) só com OK do Raphael; o próximo restore trimestral
+  vence em ~20/01/2027.
 - **Assinatura do webhook do WAHA não é exigida** (`WAHA_WEBHOOK_REQUIRE_SIGNATURE=false`,
   decisão tomada) — ver a seção WAHA acima.
 - **Atualização pela tela:** cron de 5 em 5 min roda `hostgator-setup-kit/agent.sh`
