@@ -107,7 +107,12 @@ import {
 import { readSkillReference, skillHasReferences } from './skill-references';
 import { READ_ONLY_TOOLS, wrapToolsWithBreaker, type ToolBreakerThresholds } from './tool-breaker';
 import { logToolCallSummary, wrapToolsWithCallLog } from './tool-call-log';
-import { alertarTurnoInterrompido, alertarTurnoSemResposta, turnoFicouMudo } from './turn-no-reply';
+import {
+  alertarTransferenciaNaoConcluida,
+  alertarTurnoInterrompido,
+  alertarTurnoSemResposta,
+  turnoFicouMudo,
+} from './turn-no-reply';
 import { conversaJaRespondida, deveReagendarPorJanela, reagendarTurnoPorJanela } from './window-reschedule';
 import {
   agendarAvisoDeTransferencia,
@@ -373,15 +378,15 @@ export const CHECKPOINT_INSTRUCTION =
   'sintoma, urgência e pedido, e não descreva como atual o que veio de atendimento anterior). ' +
   'Sem texto fora do JSON.';
 
+/** Motivo da transferência concluída pelo runtime porque o turno a anunciou ao paciente. */
+export const MOTIVO_HANDOFF_PROMETIDO =
+  'O assistente avisou o paciente que passaria a conversa para a equipe e não concluiu a transferência.';
+
 /**
  * Bloco de sistema RESIDENTE das tools de caso (spec 15 §5.2) — entra no prefixo
  * cacheável junto do índice de skills quando `casesEnabled`, pra não sumir em
  * conversa longa (ao contrário do índice de skills, este bloco não some).
  */
-/** Motivo da transferência concluída pelo runtime porque o turno a anunciou ao paciente. */
-export const MOTIVO_HANDOFF_PROMETIDO =
-  'O assistente avisou o paciente que passaria a conversa para a equipe e não concluiu a transferência.';
-
 const CASES_SYSTEM_BLOCK =
   '## Casos para um humano de retaguarda\n' +
   'Quando você NÃO conseguir resolver o pedido do lead sozinho (liberar acesso, corrigir algo num ' +
@@ -1039,10 +1044,9 @@ export async function runAgentTurn(
   // aviso fixo ANTES (depois do handoff o gate `stop` barraria). Fora da janela o aviso é
   // vetado: a transferência acontece mesmo assim e o aviso fica agendado para a abertura.
   // Falha no aviso nunca impede a transferência — quem pediu gente tem de chegar à equipe.
-  // Transferência DETERMINÍSTICA com aviso fixo antes — compartilhada pelo pedido de atendente
-  // e pela pergunta de preço. O aviso sai ANTES (depois do handoff o gate `stop` barraria);
-  // fora da janela ele é vetado, a transferência acontece mesmo assim e o aviso fica agendado
-  // para a abertura. Falha no aviso nunca impede a transferência.
+  //
+  // O fluxo (aviso fixo → transferência → aviso agendado se fora da janela) é compartilhado
+  // com a pergunta de preço, logo abaixo do opt-out.
   const transferirComAvisoFixo = async (opts: {
     aviso: (quem: Awaited<ReturnType<typeof expectativaDeAtendimento>>['quem']) => string;
     reason: string;
@@ -2538,16 +2542,16 @@ export async function runAgentTurn(
     const pelaPromessa = !avisoAoPaciente.jaRecusou;
     // Falhar aqui deixa o paciente com uma promessa que ninguém cumpre. Antes isto ia para
     // `noteRunError`, lido ANTES deste ponto — o erro se perdia em silêncio. Agora a equipe
-    // é avisada na Central, como no turno interrompido.
+    // é avisada na Central de que há um paciente esperando.
     const naoConcluiu = async (detalhe: string): Promise<void> => {
       runLog.error('handoff pendente NÃO concluído pelo runtime — equipe avisada na Central', {
         pela_promessa: pelaPromessa,
         detalhe,
       });
       try {
-        await alertarTurnoInterrompido(pool, { tenantId, leadId });
+        await alertarTransferenciaNaoConcluida(pool, { tenantId, leadId });
       } catch (alertErr) {
-        runLog.error('falha ao abrir aviso de atendimento interrompido (segue)', {
+        runLog.error('falha ao abrir aviso de transferência não concluída (segue)', {
           error: alertErr instanceof Error ? alertErr.name : 'unknown',
         });
       }

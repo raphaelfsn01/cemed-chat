@@ -66,6 +66,7 @@ describe("prometeTransferencia — o texto entregue anuncia que a conversa vai p
     "Entendi. Vou passar sua conversa agora para uma pessoa da nossa equipe.",
     "Vou te transferir para um atendente.",
     "Já estou encaminhando seu pedido para a equipe.",
+    "Estou passando sua conversa para a equipe agora.",
     "Vou repassar para a recepção, tá bom?",
     "Vou te passar pra equipe agora.",
     "Certo! Vou passar sua conversa para a nossa equipe. Qual o seu nome?",
@@ -82,6 +83,12 @@ describe("prometeTransferencia — o texto entregue anuncia que a conversa vai p
     "Qual especialidade você procura?",
     "Quer que eu te passe para a equipe?",
     "Posso te transferir para um atendente? Assim eles te ajudam com isso.",
+    // Revisão de 28/11: a 1ª versão do detector aceitava todas estas.
+    "Encaminhe o pedido médico para a recepção pelo e-mail.",
+    "Posso te passar as informações: a recepção abre às 7h.",
+    "Vou te passar o endereço pra você ir à recepção.",
+    "Passando pra avisar que a equipe já confirmou seu horário.",
+    "Se preferir, posso passar para a equipe.",
   ])("não promete: %s", (texto) => {
     expect(prometeTransferencia(texto)).toBe(false);
   });

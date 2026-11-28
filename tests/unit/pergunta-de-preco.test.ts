@@ -29,6 +29,8 @@ describe("detectarPerguntaDePreco", () => {
     "VOCÊS PODEM ME INFORMAR O VALOR?",
     "Bom dia! Quanto vou pagar na consulta com o geriatra?",
     "Queria um orçamento para o exame",
+    "Vcs cobram quanto?",
+    "qto custa?",
   ])("transfere: %s", (mensagem) => {
     expect(detectarPerguntaDePreco(mensagem)).toBe(true);
   });
@@ -46,6 +48,13 @@ describe("detectarPerguntaDePreco", () => {
     "Obrigado, valeu!",
     "Onde fica a clínica?",
     "Estou com dor de cabeça há 3 dias",
+    // Revisão de 28/11: a 1ª versão do detector aceitava todas estas.
+    "E quanto tempo demora o resultado?",
+    "e quanto ao jejum, precisa?",
+    "Fica quanto tempo internado?",
+    "quanto é o horário",
+    "Qual o valor de referência da glicose?",
+    "meu exame deu valor alto, quero saber se é normal",
   ])("não transfere: %s", (mensagem) => {
     expect(detectarPerguntaDePreco(mensagem)).toBe(false);
   });

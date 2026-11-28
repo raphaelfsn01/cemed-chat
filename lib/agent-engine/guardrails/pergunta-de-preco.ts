@@ -15,12 +15,13 @@
  * fica de fora — tabela em tests/unit/pergunta-de-preco.test.ts.
  */
 
-/** Minúsculas, sem acento, espaços colapsados. */
+/** Minúsculas, sem acento, espaços colapsados; "qto" vira "quanto". */
 function normalizar(texto: string): string {
   return texto
     .normalize('NFD')
     .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
+    .replace(/\bqto\b/g, 'quanto')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -28,25 +29,43 @@ function normalizar(texto: string): string {
 /** Os substantivos de preço. `\b` impede "valoriza", "custódia". */
 const TERMO_DE_PRECO = '(?:valor|valores|preco|precos|custo|custos|orcamento|orcamentos)';
 
-/** "quanto custa", "quanto fica a consulta", "quanto é o exame". */
+/**
+ * Depois de "quanto": o que faz a pergunta ser de TEMPO ou de outro assunto, não de preço —
+ * "e quanto tempo demora", "e quanto ao jejum", "fica quanto tempo internado".
+ */
+const NAO_E_PRECO_DEPOIS =
+  '(?!\\s+(?:tempo|ao|aos|a|as|dias?|horas?|minutos?|semanas?|meses|anos?|antes|depois)\\b)';
+
+/** "quanto custa", "quanto fica a consulta", "quanto é o exame" — mas não "quanto é o horário". */
 const QUANTO_CUSTA = new RegExp(
   '\\bquanto\\s+(?:custa|custam|custaria|custariam|sai|sairia|saem|fica|ficaria|ficam|e|eh|seria|' +
-    'cobra|cobram|cobraria|esta|ta|vou pagar|vai custar|vai sair|vai ficar|pago|devo pagar)\\b',
+    'cobra|cobram|cobraria|esta|ta|vou pagar|vai custar|vai sair|vai ficar|pago|devo pagar)\\b' +
+    '(?!\\s+(?:o\\s+|a\\s+)?(?:horario|tempo|prazo|espera|jejum|endereco)\\b)',
 );
 
-/** "a consulta é quanto?", "particular fica quanto?". */
-const E_QUANTO = /\b(?:e|eh|fica|ficaria|sai|sairia|custa|seria|esta|ta)\s+quanto\b/;
+/** "a consulta é quanto?", "particular fica quanto?", "vocês cobram quanto?". */
+const E_QUANTO = new RegExp(
+  `\\b(?:e|eh|fica|ficaria|sai|sairia|custa|seria|esta|ta|cobra|cobram)\\s+quanto\\b${NAO_E_PRECO_DEPOIS}`,
+);
 
 /** Um termo de preço só conta numa pergunta: "?" ou um verbo de pedir a informação. */
 const TERMO = new RegExp(`\\b${TERMO_DE_PRECO}\\b`);
 const CONTEXTO_DE_PERGUNTA =
   /\?|\b(?:qual|quais|quanto|saber|informar|informa|informe|passar|passa|passe|gostaria|queria|quero|me diz|diga|tabela|consultar|ver)\b/;
 
+/**
+ * "Valor" de EXAME não é preço: "qual o valor de referência da glicose?", "meu exame deu valor
+ * alto". Aqui o termo sozinho não decide — a pergunta segue para o modelo (que tem o veto de
+ * preço e o de orientação médica), em vez de virar "a equipe te informa o valor".
+ */
+const VALOR_DE_EXAME =
+  /\b(?:referencia|resultado|resultados|glicose|glicemia|colesterol|hemoglobina|pressao|taxa|deu|alto|alta|baixo|baixa|normal|alterado|alterada)\b/;
+
 export function detectarPerguntaDePreco(mensagem: string): boolean {
   const texto = normalizar(mensagem);
   if (texto === '') return false;
   if (QUANTO_CUSTA.test(texto) || E_QUANTO.test(texto)) return true;
-  return TERMO.test(texto) && CONTEXTO_DE_PERGUNTA.test(texto);
+  return TERMO.test(texto) && CONTEXTO_DE_PERGUNTA.test(texto) && !VALOR_DE_EXAME.test(texto);
 }
 
 /**

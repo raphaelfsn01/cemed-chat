@@ -80,6 +80,34 @@ export async function alertarTurnoInterrompido(
   return rowCount ?? 0;
 }
 
+/**
+ * O paciente ouviu que a conversa ia para a equipe e a transferência não saiu (o runtime
+ * tentou concluí-la no fim do turno e falhou). Sem este aviso ninguém saberia que há alguém
+ * esperando — o bot também não responde mais nada sobre isso.
+ */
+export async function alertarTransferenciaNaoConcluida(
+  db: pg.Pool,
+  input: { tenantId: string; leadId: string },
+): Promise<number> {
+  const { rowCount } = await db.query(
+    `insert into agent_inbox_items (organization_id, kind, severity, title, body, ref_kind, ref_id)
+     select $1, 'turn_no_reply', 'warn', $2, $3, 'contact', $4
+     where not exists (
+       select 1 from agent_inbox_items
+       where organization_id = $1 and kind = 'turn_no_reply'
+         and ref_kind = 'contact' and ref_id = $4 and status = 'open' and title = $2
+     )`,
+    [
+      input.tenantId,
+      'Paciente esperando a equipe: transferência não concluída',
+      'O assistente avisou o paciente que passaria a conversa para a equipe, mas a transferência ' +
+        'não foi feita. Abra a conversa e assuma o atendimento.',
+      input.leadId,
+    ],
+  );
+  return rowCount ?? 0;
+}
+
 export async function alertarTurnoSemResposta(
   db: pg.Pool,
   input: { tenantId: string; leadId: string; vetosPorGate: Readonly<Record<string, number>> },
