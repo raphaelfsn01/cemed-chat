@@ -271,8 +271,53 @@ export function transferenciaPrecisaDeAviso(estado: EstadoDoAviso): boolean {
  * ninguém da equipe é acionado. Quando o runtime conclui, o aviso já saiu: a ordem
  * aviso → transferência continua garantida.
  */
-export function transferenciaPendente(estado: { jaRecusou: boolean; transferiu: boolean }): boolean {
-  return estado.jaRecusou && !estado.transferiu;
+export function transferenciaPendente(estado: {
+  jaRecusou: boolean;
+  /** O turno ENTREGOU ao paciente um texto que anuncia a transferência (prometeTransferencia). */
+  prometeu?: boolean;
+  transferiu: boolean;
+}): boolean {
+  return (estado.jaRecusou || estado.prometeu === true) && !estado.transferiu;
+}
+
+/**
+ * O texto anuncia que a conversa vai para a equipe ("vou passar sua conversa para a nossa
+ * equipe", "vou te transferir para um atendente").
+ *
+ * Bug 3 (prova de 25/11/2026): o modelo enviou exatamente isso, pediu o nome e não chamou
+ * `request_human_handoff` — o paciente ficou esperando uma equipe que ninguém acionou. A
+ * spec (§11.1) manda transferir em todos os casos em que o agente diz isso, então o
+ * anúncio entregue passa a deixar a transferência pendente, e o runtime a conclui no fim do
+ * turno (ver transferenciaPendente).
+ *
+ * Mais estreito que o detector de promessa humana de `guardrails/human-promise.ts`: lá
+ * "verificar com a equipe" conta (promete uma ação de retaguarda, que pede um caso); aqui só
+ * o verbo de passar a conversa adiante, com um destino humano depois de "para/pra/ao".
+ * "Você pode passar na recepção" (o paciente vai até lá), "nossa equipe está à disposição" e a
+ * oferta em pergunta ("quer que eu te passe para a equipe?") ficam de fora.
+ */
+const VERBO_DE_TRANSFERIR = '(?:transfer|encaminh|repass|pass)\\w*';
+const DESTINO_HUMANO =
+  '(?:equipe|atendente|atendentes|recepcao|secretaria|pessoa|humano|colega|colegas|time|setor)';
+const ANUNCIO_DE_TRANSFERENCIA = new RegExp(
+  `\\b${VERBO_DE_TRANSFERIR}[^.!?\\n]{0,30}?\\b(?:para|pra|pro|ao|a)\\b[^.!?\\n]{0,25}?\\b${DESTINO_HUMANO}\\b`,
+);
+
+const OFERTA = /\b(?:quer|queria|gostaria|posso|podemos|prefere|deseja)\b/;
+
+export function prometeTransferencia(texto: string): boolean {
+  const normalizado = texto
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  // Frase a frase, e a pergunta não conta: "quer que eu te passe para a equipe?" é oferta —
+  // transferir antes da resposta seria decidir pelo paciente.
+  const frasesComPontuacao = normalizado.match(/[^.!?\n]+[.!?\n]*/g) ?? [];
+  // "Vou repassar para a recepção, tá bom?" continua sendo anúncio: só a pergunta com cara de
+  // oferta (quer/posso/gostaria/prefere/deseja) fica de fora.
+  return frasesComPontuacao.some(
+    (frase) => ANUNCIO_DE_TRANSFERENCIA.test(frase) && !(frase.includes('?') && OFERTA.test(frase)),
+  );
 }
 
 /**

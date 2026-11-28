@@ -67,6 +67,7 @@ import {
   mensagemDeFallbackDoVeto,
   mensagemDeReescrita,
   performHumanHandoff,
+  prometeTransferencia,
   transferenciaPendente,
 } from './human-handoff';
 import { detectMedicalEmergency, EMERGENCY_MESSAGES } from './medical-emergency';
@@ -375,6 +376,10 @@ export const CHECKPOINT_INSTRUCTION =
  * cacheável junto do índice de skills quando `casesEnabled`, pra não sumir em
  * conversa longa (ao contrário do índice de skills, este bloco não some).
  */
+/** Motivo da transferência concluída pelo runtime porque o turno a anunciou ao paciente. */
+export const MOTIVO_HANDOFF_PROMETIDO =
+  'O assistente avisou o paciente que passaria a conversa para a equipe e não concluiu a transferência.';
+
 const CASES_SYSTEM_BLOCK =
   '## Casos para um humano de retaguarda\n' +
   'Quando você NÃO conseguir resolver o pedido do lead sozinho (liberar acesso, corrigir algo num ' +
@@ -1237,7 +1242,15 @@ export async function runAgentTurn(
   // ser tentado ANTES — e a tool recusa uma vez quando não foi.
   // `pedido` guarda o payload da chamada recusada (o motivo) para o runtime concluir a
   // transferência com ele se o modelo não a refizer — ver transferenciaPendente.
-  const avisoAoPaciente = { tentou: false, jaRecusou: false, transferiu: false, pedido: undefined as unknown };
+  // `prometeu`: o turno ENTREGOU um texto que anuncia a transferência (prometeTransferencia)
+  // — ela fica pendente e o runtime a conclui se o modelo não chamar a tool (bug 3).
+  const avisoAoPaciente = {
+    tentou: false,
+    jaRecusou: false,
+    prometeu: false,
+    transferiu: false,
+    pedido: undefined as unknown,
+  };
   // Aviso fixo devido ao paciente: um envio foi vetado por QUALIDADE e nada foi entregue
   // depois. O 1º veto manda o modelo reescrever; se em vez disso ele transfere, a trava
   // "avise antes" não segura quando já houve OUTRO envio entregue no turno — e a conversa ia
@@ -1749,7 +1762,12 @@ export async function runAgentTurn(
                   fallback.outcome.kind === 'already_sent' ||
                   fallback.outcome.kind === 'queued');
               if (fallback.status === 'sent') outcomes.push(fallback.outcome);
-              if (entregue) avisoAoPaciente.tentou = true;
+              if (entregue) {
+                avisoAoPaciente.tentou = true;
+                // O texto fixo diz "vou passar sua conversa agora para uma pessoa da nossa
+                // equipe": entregue, a transferência é devida mesmo que o modelo não a chame.
+                avisoAoPaciente.prometeu = true;
+              }
               return { fallback, entregue };
             };
             if (qualityVetoCount < MAX_VETOS_DE_QUALIDADE || qualityFallbackAttempted) {
@@ -1836,10 +1854,12 @@ export async function runAgentTurn(
               // O aviso só vale quando ENTREGUE (human-handoff.ts): envio vetado não libera
               // a transferência, senão o paciente fica sem mensagem e sem equipe avisada.
               avisoAoPaciente.tentou = true;
+              if (prometeTransferencia(body)) avisoAoPaciente.prometeu = true;
               avisoFixoPendente = undefined; // o paciente recebeu algo depois do veto
               return { ok: true, status: 'enviada', message_id: outcome.messageId };
             case 'queued':
               avisoAoPaciente.tentou = true; // aceita pelo canal: sairá quando a sessão voltar
+              if (prometeTransferencia(body)) avisoAoPaciente.prometeu = true;
               avisoFixoPendente = undefined;
               return {
                 ok: true,
@@ -2477,11 +2497,30 @@ export async function runAgentTurn(
   const responseMessages =
     fitaDoRun !== null && deps.knobs.prune !== undefined ? pruneToolResults(fitaDoRun, deps.knobs.prune) : fitaDoRun;
 
-  // Transferência recusada por falta de aviso e NÃO refeita pelo modelo: o runtime conclui
-  // (ver transferenciaPendente). O aviso do modelo já saiu a esta altura — ou, se foi vetado,
-  // o aviso fixo sai agora (antesDeTransferir) —, então a ordem continua certa.
+  // Transferência devida e NÃO feita pelo modelo: o runtime conclui (ver transferenciaPendente).
+  // Dois caminhos: a tool foi recusada por falta de aviso e o modelo não a refez, ou o turno
+  // entregou ao paciente um texto anunciando a transferência ("vou passar sua conversa para a
+  // equipe") sem chamar a tool (bug 3). O aviso já saiu a esta altura — ou, se foi vetado, o
+  // aviso fixo sai agora (antesDeTransferir) —, então a ordem continua certa.
   // A 2ª chamada nunca é recusada, e o payload já passou pela validação na 1ª.
   if (transferenciaPendente(avisoAoPaciente)) {
+    const pelaPromessa = !avisoAoPaciente.jaRecusou;
+    // Falhar aqui deixa o paciente com uma promessa que ninguém cumpre. Antes isto ia para
+    // `noteRunError`, lido ANTES deste ponto — o erro se perdia em silêncio. Agora a equipe
+    // é avisada na Central, como no turno interrompido.
+    const naoConcluiu = async (detalhe: string): Promise<void> => {
+      runLog.error('handoff pendente NÃO concluído pelo runtime — equipe avisada na Central', {
+        pela_promessa: pelaPromessa,
+        detalhe,
+      });
+      try {
+        await alertarTurnoInterrompido(pool, { tenantId, leadId });
+      } catch (alertErr) {
+        runLog.error('falha ao abrir aviso de atendimento interrompido (segue)', {
+          error: alertErr instanceof Error ? alertErr.name : 'unknown',
+        });
+      }
+    };
     try {
       const res = await applyRequestHumanHandoff(
         pool,
@@ -2492,17 +2531,21 @@ export async function runAgentTurn(
           aviso: avisoAoPaciente,
           antesDeTransferir: avisoAntesDaTransferencia,
         },
-        avisoAoPaciente.pedido ?? {},
+        avisoAoPaciente.pedido ?? (pelaPromessa ? { reason: MOTIVO_HANDOFF_PROMETIDO } : {}),
       );
       if (res.ok) {
         avisoAoPaciente.transferiu = true;
         await agendarSeTransferiuCalado();
-        runLog.warn('handoff concluído pelo runtime: o modelo avisou o paciente mas não refez a transferência');
+        runLog.warn(
+          pelaPromessa
+            ? 'handoff concluído pelo runtime: o turno anunciou a transferência ao paciente e o modelo não a chamou'
+            : 'handoff concluído pelo runtime: o modelo avisou o paciente mas não refez a transferência',
+        );
       } else {
-        noteRunError(new Error(`handoff pendente não concluído pelo runtime (${res.error.code})`));
+        await naoConcluiu(res.error.code);
       }
     } catch (err) {
-      noteRunError(err instanceof Error ? err : new Error(String(err)));
+      await naoConcluiu(err instanceof Error ? err.name : 'unknown');
     }
   }
 
