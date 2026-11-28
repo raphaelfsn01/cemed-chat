@@ -369,14 +369,19 @@ export interface LeadCheckpointRow extends CheckpointContent {
   created_at: Date;
 }
 
-/** Instrução FIXA do fechamento — o runtime a impõe; o teste a usa como marcador. */
+/**
+ * Instrução FIXA do fechamento — o runtime a impõe; o teste a usa como marcador.
+ *
+ * Não pede para o modelo datar os fatos: o fechamento não sabe quando aconteceu o que já
+ * vinha no resumo sem data, e em 28/11/2026 carimbou com o dia de hoje uma dor no peito de
+ * 15/11. A data confiável é a do sistema, no cabeçalho do bloco (`ritualBlocks`).
+ */
 export const CHECKPOINT_INSTRUCTION =
   'Feche o turno AGORA. Responda SOMENTE com um JSON válido no formato ' +
   '{"commitments": string[], "objections": string[], "next_action": string|null, "rolling_summary": string} ' +
   '— compromissos assumidos, objeções do lead, próxima ação e o resumo acumulado ' +
-  'da conversa até aqui (inclua o que o resumo anterior já dizia; ponha a data DD/MM ao lado de ' +
-  'sintoma, urgência e pedido, e não descreva como atual o que veio de atendimento anterior). ' +
-  'Sem texto fora do JSON.';
+  'da conversa até aqui (inclua o que o resumo anterior já dizia, e não descreva como atual o que ' +
+  'veio de atendimento anterior). Sem texto fora do JSON.';
 
 /** Motivo da transferência concluída pelo runtime porque o turno a anunciou ao paciente. */
 export const MOTIVO_HANDOFF_PROMETIDO =
