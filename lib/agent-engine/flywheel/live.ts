@@ -6,15 +6,20 @@
  */
 import type pg from 'pg';
 
+import type { ProviderRegistry } from '../edge/llm/providers';
 import { runModelCall, type LlmEdgeConfig } from '../edge/llm/run-model-call';
 import type { Logger } from '../obs/logger';
 import { aggregateFollowupOutcomes, type FlowOutcomeStat } from '../../followup/outcome-stats';
 
-const JUDGE_MODEL = 'claude-haiku-4-5';
-// O distiller PRECISA de modelo próprio: o flywheel roda org-wide sem turno/agent
-// para herdar, então sem isto ele cai no settings.llm.default_model — não setado
-// em self-host configurado pela tela — e a rodada falha "modelo LLM não definido".
-const DISTILLER_MODEL = 'claude-haiku-4-5';
+// Juiz e distiller rodam com o provider e o modelo da chamada `agent_turn` do PRÓPRIO
+// turno julgado (ver collectRecentTurns). Regra de aux-model-args.ts: modelo e provider
+// vêm sempre do mesmo lugar.
+//
+// Antes eram constantes `'claude-haiku-4-5'` — id nu da Anthropic — mandadas pelo
+// provider da org. Na OpenRouter (que só aceita id qualificado) TODA rodada falhava com
+// "is not a valid model ID" (produção, 15/11 a 28/11/2026). E o `default_model` da org
+// também não serve de fallback: pode não estar setado (self-host configurado pela tela)
+// ou ser o modelo caro.
 const DIMENSION = 'memory_hygiene';
 const DATASET = 'live';
 
@@ -22,6 +27,15 @@ interface TurnRow {
   job_id: string;
   organization_id: string;
   contact_id: string;
+  /** Provider e modelo da chamada `agent_turn` deste turno — o par que funcionou ali. */
+  provider: string;
+  model: string;
+}
+
+/** "google/gemini-2.5-flash" → "google"; id nu ("claude-haiku-4-5") → o provider. */
+function familiaDoJuiz(turn: TurnRow): string {
+  const barra = turn.model.indexOf('/');
+  return barra > 0 ? turn.model.slice(0, barra) : turn.provider;
 }
 
 interface TraceMaterial {
@@ -32,10 +46,15 @@ interface TraceMaterial {
 
 async function collectRecentTurns(pool: pg.Pool, limit: number): Promise<TurnRow[]> {
   const { rows } = await pool.query<TurnRow>(
-    `select j.id as job_id, j.organization_id, j.contact_id
+    `select j.id as job_id, j.organization_id, j.contact_id, c.provider, c.model
      from job_queue j
+     cross join lateral (
+       select provider, model from llm_calls c
+       where c.job_id = j.id and c.organization_id = j.organization_id and c.purpose = 'agent_turn'
+       order by c.created_at desc
+       limit 1
+     ) c
      where j.kind = 'inbound_turn' and j.status = 'done' and j.contact_id is not null
-       and exists (select 1 from llm_calls c where c.job_id = j.id and c.purpose = 'agent_turn')
      order by j.created_at desc
      limit $1`,
     [limit],
@@ -131,10 +150,11 @@ export interface FlywheelRunResult {
 export async function runFlywheelOnce(
   pool: pg.Pool,
   llmCfg: LlmEdgeConfig,
-  opts: { limit: number; log: Logger },
+  opts: { limit: number; log: Logger; registry?: ProviderRegistry },
 ): Promise<FlywheelRunResult> {
   const runId = crypto.randomUUID();
   const { limit, log } = opts;
+  const deps = { log, ...(opts.registry !== undefined ? { registry: opts.registry } : {}) };
   const turns = await collectRecentTurns(pool, limit);
   log.info('flywheel: turnos reais coletados', { run_id: runId, turns: turns.length });
   let judged = 0;
@@ -152,10 +172,11 @@ export async function runFlywheelOnce(
         leadId: turn.contact_id,
         jobId: turn.job_id,
         purpose: 'flywheel_judge',
-        model: JUDGE_MODEL,
+        model: turn.model,
+        llmOverride: { provider: turn.provider },
         messages: [{ role: 'user', content: judgePrompt(material, optionOrder) }],
       },
-      { log },
+      deps,
     );
     const verdict = parseJson<{ verdict: string; missing_facts?: string[] }>(judgedCall.result.text);
     const verdictValue = ['yes', 'no', 'unknown'].includes(verdict.verdict) ? verdict.verdict : 'unknown';
@@ -163,7 +184,7 @@ export async function runFlywheelOnce(
     const { rowCount } = await pool.query(
       `insert into flywheel_judge_verdicts
          (organization_id, dataset, trace_id, dimension, verdict, option_order, judge_family, model, provenance, run_id)
-       values ($1,$2,$3,$4,$5,$6,'anthropic',$7,$8,$9)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        on conflict (dataset, trace_id, dimension) do nothing`,
       [
         turn.organization_id,
@@ -172,7 +193,8 @@ export async function runFlywheelOnce(
         DIMENSION,
         verdictValue,
         optionOrder,
-        JUDGE_MODEL,
+        familiaDoJuiz(turn),
+        turn.model,
         JSON.stringify({ source: 'live_turn', job_id: turn.job_id, contact_id: turn.contact_id }),
         runId,
       ],
@@ -190,10 +212,11 @@ export async function runFlywheelOnce(
           leadId: turn.contact_id,
           jobId: turn.job_id,
           purpose: 'flywheel_distiller',
-          model: DISTILLER_MODEL,
+          model: turn.model,
+          llmOverride: { provider: turn.provider },
           messages: [{ role: 'user', content: distillerPrompt(verdict.missing_facts ?? []) }],
         },
-        { log },
+        deps,
       );
       const proposal = parseJson<{ content: string; scope?: string }>(distilled.result.text);
       const isOrg = proposal.scope?.toLowerCase().trim() === 'org';
