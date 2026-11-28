@@ -51,7 +51,18 @@ interface TraceMaterial {
   rollingSummary: string;
 }
 
-async function collectRecentTurns(pool: pg.Pool, limit: number): Promise<TurnRow[]> {
+/**
+ * Só turnos que o juiz ainda não viu, e só da última semana.
+ *
+ * O `on conflict do nothing` do insert sozinho não bastava: ele descarta o veredito
+ * repetido DEPOIS de a chamada ao juiz já ter sido paga, e cada rodada (a cada 6h)
+ * re-julgava os mesmos N turnos mais recentes. A janela impede o efeito inverso — com
+ * os recentes julgados, a coleta não desce a turnos antigos (cada um seria pago uma
+ * vez, mas o backlog inteiro de uma vez só).
+ */
+const JANELA_DE_COLETA = '7 days';
+
+export async function collectRecentTurns(pool: pg.Pool, limit: number): Promise<TurnRow[]> {
   const { rows } = await pool.query<TurnRow>(
     `select j.id as job_id, j.organization_id, j.contact_id, c.provider, c.model
      from job_queue j
@@ -62,9 +73,14 @@ async function collectRecentTurns(pool: pg.Pool, limit: number): Promise<TurnRow
        limit 1
      ) c
      where j.kind = 'inbound_turn' and j.status = 'done' and j.contact_id is not null
+       and j.created_at > now() - $4::interval
+       and not exists (
+         select 1 from flywheel_judge_verdicts v
+         where v.dataset = $2 and v.trace_id = j.id::text and v.dimension = $3
+       )
      order by j.created_at desc
      limit $1`,
-    [limit],
+    [limit, DATASET, DIMENSION, JANELA_DE_COLETA],
   );
   return rows;
 }
@@ -291,8 +307,8 @@ export async function runFlywheelLoop(
   signal: AbortSignal,
 ): Promise<void> {
   while (!signal.aborted) {
-    // dorme PRIMEIRO: no boot os turnos recentes já foram julgados pela rodada
-    // anterior (dedup pela unique), e subir o worker não deve custar LLM.
+    // dorme PRIMEIRO: subir o worker não deve custar LLM. A coleta já pula o turno
+    // julgado (ver collectRecentTurns), então a rodada só paga por turno novo.
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, opts.intervalMs);
       signal.addEventListener('abort', () => {
