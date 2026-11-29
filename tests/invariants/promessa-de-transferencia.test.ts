@@ -249,6 +249,7 @@ beforeEach(async () => {
     ]);
   }
   await pool.query(`delete from agent_inbox_items where ref_id = $1`, [CONTACT]);
+  await pool.query(`delete from send_ledger where organization_id = $1 and contact_id = $2`, [ORG, CONTACT]);
   await pool.query(`delete from cron_jobs where organization_id = $1 and contact_id = $2`, [ORG, CONTACT]);
   await pool.query(
     `delete from messages where organization_id = $1 and conversation_id = $2 and direction = 'outbound'`,
@@ -303,6 +304,40 @@ describe("promessa de transferência entregue vira transferência (bug 3)", () =
     expect(erro).toBeNull();
     expect(await forceHuman()).toBe(false);
     expect(await avisosNaCentral()).toEqual([]);
+  });
+
+  it("anúncio barrado pelo spinning: o código manda o aviso fixo e a transferência sai (prova de 28/11)", async () => {
+    // O mesmo anúncio já saiu para outros pacientes pelo número: o `mass_identical` o barra.
+    const anuncio = "Vou passar sua conversa para a nossa equipe, que vai te ajudar com o agendamento.";
+    const { recordCopy } = await import("@/lib/agent-engine/spinning/store");
+    await recordCopy(pool, ORG, SESSION, anuncio);
+    await recordCopy(pool, ORG, SESSION, anuncio);
+    // O contato JÁ recebeu mensagem nossa antes (o dublê do canal não grava o ledger): a
+    // isenção da 1ª resposta não se aplica, como na produção.
+    const { job: anterior } = await m.queue.enqueueJob(pool, ORG, {
+      kind: "inbound_turn",
+      leadId: CONTACT,
+      payload: { conversation_id: CONV, contact_id: CONTACT, channel_session_id: SESSION, inbound_message_id: MSG, crm_event_id: EVENTO },
+      maxAttempts: 1,
+    });
+    await pool.query(`update job_queue set status = 'done' where id = $1`, [anterior.id]);
+    await pool.query(
+      `insert into send_ledger (organization_id, contact_id, job_id, seq, body_hash, status)
+       values ($1,$2,$3,1,'semente','accepted')`,
+      [ORG, CONTACT, anterior.id],
+    );
+
+    const { erro } = await rodaTurno(
+      montaHandler(modeloRoteirizado([[envio("Entendido, Andrea!")], [envio(anuncio)]])),
+    );
+
+    expect(erro).toBeNull();
+    expect(enviados[0]).toBe("Entendido, Andrea!");
+    // Antes: o paciente lia só "Entendido, Andrea!" e era transferido sem saber.
+    expect(enviados).toHaveLength(2);
+    expect(enviados[1]).toContain("Vou passar sua conversa agora para uma pessoa da nossa equipe.");
+    expect(logs).toContain("aviso de transferência do modelo barrado pelo spinning — aviso fixo enviado pelo código");
+    expect(await forceHuman()).toBe(true);
   });
 
   it("resposta comum não transfere", async () => {
