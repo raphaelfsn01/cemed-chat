@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState, type CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useAuth } from "@/hooks/auth/AuthProvider";
 import { useClaimConversation } from "@/hooks/inbox/useClaimConversation";
@@ -17,6 +17,14 @@ import { Composer, type ComposerHandle } from "./Composer";
 import { ConversationHeader } from "./ConversationHeader";
 import { RetentionNotice } from "./RetentionNotice";
 import { CRMSidePanel } from "./CRMSidePanel";
+import { DivisoriaPainel } from "./DivisoriaPainel";
+import {
+  COOKIE_LARGURAS_INBOX,
+  LARGURAS_PADRAO,
+  serializarLarguras,
+  type LargurasInbox,
+  type PainelRedimensionavel,
+} from "@/lib/inbox/larguras-paineis";
 import { InboxKeyboardShortcuts } from "./InboxKeyboardShortcuts";
 import { ShortcutsHelpDialog } from "./ShortcutsHelpDialog";
 import { Button } from "@/components/ui/button";
@@ -49,7 +57,22 @@ function parseFilterParam(v: string | null): InboxTab {
   return v && FILTER_TABS.includes(v as InboxTab) ? (v as InboxTab) : "unassigned";
 }
 
-export function InboxLayout() {
+const VAR_CSS: Record<PainelRedimensionavel, string> = {
+  lista: "--inbox-lista",
+  contato: "--inbox-contato",
+};
+
+function gravarCookie(l: LargurasInbox) {
+  // Preferência de tela por navegador; lida no servidor (page.tsx) para não haver flash.
+  document.cookie = `${COOKIE_LARGURAS_INBOX}=${serializarLarguras(l)}; path=/app; max-age=31536000; samesite=lax`;
+}
+
+export function InboxLayout({
+  larguras: largurasIniciais = LARGURAS_PADRAO,
+}: {
+  /** Larguras salvas no cookie, lidas pelo servidor. */
+  larguras?: LargurasInbox;
+} = {}) {
   const { activeOrg } = useAuth();
   const orgId = activeOrg?.orgId ?? null;
 
@@ -104,6 +127,31 @@ export function InboxLayout() {
   const [visibleIds, setVisibleIds] = useState<string[]>([]);
   const [helpOpen, setHelpOpen] = useState(false);
   const composerRef = useRef<ComposerHandle | null>(null);
+
+  // Colunas redimensionáveis (a partir de `lg`). O arrasto mexe só na variável
+  // CSS do contêiner; estado e cookie mudam ao soltar.
+  const [larguras, setLarguras] = useState<LargurasInbox>(largurasIniciais);
+  const gradeRef = useRef<HTMLDivElement | null>(null);
+  const listaRef = useRef<HTMLDivElement | null>(null);
+  const conversaRef = useRef<HTMLDivElement | null>(null);
+  const contatoRef = useRef<HTMLDivElement | null>(null);
+  const preview = useCallback((painel: PainelRedimensionavel, px: number) => {
+    gradeRef.current?.style.setProperty(VAR_CSS[painel], `${px}px`);
+  }, []);
+  const commit = useCallback((painel: PainelRedimensionavel, px: number) => {
+    setLarguras((atual) => {
+      const nova = { ...atual, [painel]: px };
+      gravarCookie(nova);
+      return nova;
+    });
+  }, []);
+  const resetar = useCallback(
+    (painel: PainelRedimensionavel) => {
+      preview(painel, LARGURAS_PADRAO[painel]);
+      commit(painel, LARGURAS_PADRAO[painel]);
+    },
+    [preview, commit],
+  );
 
   const filters: ConversationsFilters = useMemo(
     () => ({
@@ -218,15 +266,46 @@ export function InboxLayout() {
   // Abaixo de `md` cabe UM painel: sem conversa aberta, a lista; com conversa, a
   // conversa. A troca é só CSS (`hidden md:flex`), decidida pelo `?id=` que o
   // servidor também enxerga.
+  //
+  // A partir de `lg` as larguras da lista e do contato saem das variáveis CSS
+  // `--inbox-lista`/`--inbox-contato`, que as alças (DivisoriaPainel) arrastam.
+  // A trilha de cada uma é `max(mínimo, min(escolhida, 100% - outra - 360px))`:
+  // se a janela encolher depois de salvar uma largura grande, a lista e o
+  // contato cedem antes da conversa, que nunca fica com menos de 360px (salvo
+  // quando nem os mínimos cabem). Os números repetem LIMITES_LARGURA e
+  // CONVERSA_MINIMA_PX de lib/inbox/larguras-paineis.ts — o Tailwind precisa da
+  // classe literal.
   return (
-    <div className="grid h-[calc(100dvh-3.5rem-2*var(--space-4))] w-full lg:h-[calc(100dvh-3.5rem-2*var(--space-6))] grid-cols-1 md:grid-cols-[280px_minmax(0,1fr)] lg:grid-cols-[300px_minmax(0,1fr)] xl:grid-cols-[300px_minmax(0,1fr)_320px]">
+    <div
+      ref={gradeRef}
+      style={
+        {
+          "--inbox-lista": `${larguras.lista}px`,
+          "--inbox-contato": `${larguras.contato}px`,
+        } as CSSProperties
+      }
+      className="grid h-[calc(100dvh-3.5rem-2*var(--space-4))] w-full lg:h-[calc(100dvh-3.5rem-2*var(--space-6))] grid-cols-1 md:grid-cols-[280px_minmax(0,1fr)] lg:grid-cols-[max(240px,min(var(--inbox-lista),calc(100%_-_360px)))_minmax(0,1fr)] xl:grid-cols-[max(240px,min(var(--inbox-lista),calc(100%_-_var(--inbox-contato)_-_360px)))_minmax(0,1fr)_max(260px,min(var(--inbox-contato),calc(100%_-_var(--inbox-lista)_-_360px)))]"
+    >
       <div
+        ref={listaRef}
         className={cn(
-          "h-full min-h-0 flex-col border-border md:border-r",
+          "relative h-full min-h-0 flex-col border-border md:border-r",
           selectedId ? "hidden md:flex" : "flex",
         )}
         data-painel="lista"
       >
+        <DivisoriaPainel
+          painel="lista"
+          valor={larguras.lista}
+          lado="direita"
+          painelRef={listaRef}
+          conversaRef={conversaRef}
+          onPreview={(px) => preview("lista", px)}
+          onCommit={(px) => commit("lista", px)}
+          onReset={() => resetar("lista")}
+          label="Redimensionar lista de conversas"
+          className="hidden lg:block"
+        />
         <InboxFilters value={filterValue} onChange={setFilterValue} />
         <div className="min-h-0 flex-1 overflow-hidden">
           <ConversationList
@@ -241,6 +320,7 @@ export function InboxLayout() {
       </div>
 
       <div
+        ref={conversaRef}
         className={cn("h-full min-h-0 flex-col", selectedId ? "flex" : "hidden md:flex")}
         data-painel="conversa"
       >
@@ -277,7 +357,18 @@ export function InboxLayout() {
         )}
       </div>
 
-      <div className="hidden h-full min-h-0 xl:block">
+      <div ref={contatoRef} className="relative hidden h-full min-h-0 xl:block" data-painel="contato">
+        <DivisoriaPainel
+          painel="contato"
+          valor={larguras.contato}
+          lado="esquerda"
+          painelRef={contatoRef}
+          conversaRef={conversaRef}
+          onPreview={(px) => preview("contato", px)}
+          onCommit={(px) => commit("contato", px)}
+          onReset={() => resetar("contato")}
+          label="Redimensionar painel do contato"
+        />
         <CRMSidePanel conversation={selectedConversation} />
       </div>
       {/* Abaixo de `xl` a coluna do contato não cabe; antes ela simplesmente
