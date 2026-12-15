@@ -9,17 +9,27 @@ aparecem para quem abre a tela. Nada saía do servidor para avisar alguém.
 ## Como funciona
 
 - O serviço `scheduler` chama `/api/v1/cron/vigia` a cada 5 min.
-- A vigia confere seis coisas:
+- A vigia confere:
 
   | O quê | Vira problema quando |
   |---|---|
-  | Banco (API REST do Supabase) | não responde duas vezes seguidas, com 5 s entre elas |
+  | Banco (API REST do Supabase) | não responde |
   | Redis | não responde |
   | WAHA | não responde (sem WAHA configurado, não conta) |
-  | Sessão de WhatsApp (WAHA ou Meta) | está fora de `WORKING` há 10 min ou mais |
-  | Fila do agente | tem job vencido há mais de 10 min que ninguém pegou (o worker deve estar fora do ar) |
-  | Central | tem job morto (`job_dead` ou `event_dead`) aberto, sem resolver |
+  | Worker do agente (`http://worker:8787/healthz`) | não responde 200 |
+  | Domínio público (`NEXT_PUBLIC_APP_URL`, só se for https) | não responde ou responde 5xx. O webhook da Meta chega por ele. |
+  | Sessão de WhatsApp (WAHA ou Meta) | está fora de `WORKING` há mais de 10 min e menos de 24 h |
+  | Mensagens de pacientes sem processar (`event_log`) | há despacho do agente parado há mais de 10 min (pega o worker caído mesmo com a fila de jobs vazia) |
+  | Fila de jobs do agente | há job vencido há mais de 10 min que ninguém pegou |
+  | Central | entrou aviso crítico na última hora: job morto, follow-up morto, mensagem travada |
 
+  Toda sonda que deu "fora" é medida de novo depois de 5 s: um restart de segundos, num deploy, não vira e-mail.
+
+- **Por que as janelas de "recente":** o healthchecks.io só manda e-mail quando o check **muda** de verde para vermelho. Se algo ficasse vermelho para sempre (um aviso antigo na Central, o número de teste desconectado de propósito), a próxima queda de verdade não geraria e-mail nenhum. Por isso:
+  - sessão fora há mais de 24 h para de contar;
+  - aviso da Central conta só na primeira hora.
+
+  O e-mail já saiu quando o problema começou. Banco, Redis, worker e domínio contam sempre.
 - Depois pinga o `ALERTA_PING_URL`:
   - tudo bem: pinga a própria URL;
   - com problema: pinga `<url>/fail`, com a lista no corpo.
@@ -66,11 +76,15 @@ aparecem para quem abre a tela. Nada saía do servidor para avisar alguém.
 | Redis / WAHA não responde | `docker compose -f docker-compose.prod.yml ps`; reinicie o serviço caído com `up -d <serviço>`. |
 | WhatsApp (waha) fora do ar: SCAN_QR_CODE ou FAILED | Conexões → reconectar e ler o QR de novo. |
 | WhatsApp (meta_cloud) fora do ar | Conferir o token e o número no painel da Meta. |
-| Fila do agente parada | `docker ps` (o `worker` está de pé?) e `docker logs --since 15m cemed-chat-worker-1`. |
-| Job morto sem resolver na Central | Agente de IA → **Alertas**: ler, tratar a conversa e resolver o aviso. Enquanto houver um aberto, o check fica vermelho. |
+| Worker não responde / mensagens sem processar / fila parada | `docker ps` (o `worker` está de pé?) e `docker logs --since 15m cemed-chat-worker-1`. O worker é construído na VPS: ver `docs/runbooks/deploy.md`. Uma fila parada com o worker de pé pode ser o reaper de um job que ficou `running` num restart (até 10 min); se passar disso, investigar. |
+| Domínio público não responde | `docker logs --since 15m cemed-chat-caddy-1`; certificado, DNS ou o próprio Caddy. |
+| Aviso crítico novo na Central | Agente de IA → **Alertas**: ler, tratar a conversa e resolver o aviso. O check volta ao verde sozinho depois de 1 h. |
 | Ausência de ping (sem lista) | O servidor, o `app` ou o `scheduler` caiu. `docker ps` na VPS; se a VPS não responde, ver o painel da hospedagem. |
 
 ## O que a vigia não vê
+
+- **Token da Meta vencido ou número desconectado na Meta:** nada no sistema muda a sessão `meta_cloud` de `WORKING` sozinho. Isso só aparece quando um envio falha e vira "mensagem travada" na Central (linha "aviso crítico"). Uma sonda própria da Meta fica para quando o canal Meta for ao ar.
+- **Sessão do WAHA que oscila:** o webhook `session.status` regrava `last_status_change_at` a cada evento, então uma sessão que alterna de status em menos de 10 min nunca passa da tolerância.
 
 - **Erro dentro de uma conversa** (o agente respondeu errado, o follow-up não saiu): isso continua indo para a Central.
 - **Saldo da OpenRouter / chave de IA vencida:** aparece como turnos falhando e, depois de 5 tentativas, como job morto, então chega pela linha "job morto".

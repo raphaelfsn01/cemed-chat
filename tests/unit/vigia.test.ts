@@ -5,26 +5,41 @@
  * Cada caso protege contra um defeito concreto:
  *   - tudo bem → ping de sucesso (sem ele, o healthchecks.io dispararia alerta
  *     de ausência a cada 15 min, e alerta que toca sempre é alerta ignorado);
- *   - banco fora → um problema só, sem repetir "não consegui ler" três vezes;
- *   - sessão oscilando (< 10 min fora) não alerta; parada há 10 min alerta;
- *   - fila parada e jobs mortos viram linhas legíveis;
+ *   - banco fora → um problema só, sem repetir "não consegui ler" várias vezes;
+ *   - worker fora com a job_queue VAZIA é queda (quem cria os jobs é o próprio
+ *     worker; achado da revisão de 15/12);
+ *   - problema que depende de humano só conta enquanto é recente: vermelho
+ *     permanente mascararia a próxima queda (o healthchecks.io só manda e-mail
+ *     na transição);
+ *   - URL de ping mal digitada não lança, e `/fail` vai no caminho, não na query;
  *   - o corpo do ping não leva nada além de contagem, status e minutos.
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { avaliar, avisar, type Leituras } from "@/lib/vigia/vigia";
+import {
+  avaliar,
+  avisar,
+  comNovaTentativa,
+  sondarHttp,
+  urlDePing,
+  type Leituras,
+} from "@/lib/vigia/vigia";
 
 const AGORA = new Date("2026-12-15T15:00:00Z");
 const OK = { status: "ok" as const, latency_ms: 10 };
+const NAO_CONFIGURADO = { status: "degraded" as const, latency_ms: 0, error: "not_configured" };
 
 function leituras(parcial: Partial<Leituras> = {}): Leituras {
   return {
     banco: OK,
     redis: OK,
     waha: OK,
+    worker: OK,
+    dominio: OK,
     sessoes: [],
-    filaParada: { quantidade: 0, maisAntiga: null },
-    jobsMortos: 0,
+    eventosParados: { quantidade: 0, maisAntigo: null },
+    filaParada: { quantidade: 0, maisAntigo: null },
+    avisosRecentes: 0,
     ...parcial,
   };
 }
@@ -38,8 +53,8 @@ describe("avaliar", () => {
     expect(avaliar(leituras(), AGORA)).toEqual({ saudavel: true, problemas: [] });
   });
 
-  it("WAHA não configurado (degraded) não é problema: instalação só com Meta", () => {
-    const r = avaliar(leituras({ waha: { status: "degraded", latency_ms: 0, error: "not_configured" } }), AGORA);
+  it("sonda não configurada (degraded) não é problema: WAHA ausente, dev sem domínio https, deploy sem worker", () => {
+    const r = avaliar(leituras({ waha: NAO_CONFIGURADO, worker: NAO_CONFIGURADO, dominio: NAO_CONFIGURADO }), AGORA);
     expect(r.saudavel).toBe(true);
   });
 
@@ -48,66 +63,135 @@ describe("avaliar", () => {
       leituras({
         banco: { status: "down", latency_ms: 3000, error: "http_503" },
         sessoes: null,
+        eventosParados: null,
         filaParada: null,
-        jobsMortos: null,
+        avisosRecentes: null,
       }),
       AGORA,
     );
-    expect(r.saudavel).toBe(false);
-    expect(r.problemas).toEqual(["Banco: a API do Supabase não responde (http_503)."]);
+    expect(r).toEqual({ saudavel: false, problemas: ["Banco: a API do Supabase não responde (http_503)."] });
   });
 
-  it("Redis e WAHA fora entram cada um na lista", () => {
+  it("Redis, WAHA, worker e domínio fora entram cada um na lista", () => {
     const r = avaliar(
       leituras({
         redis: { status: "down", latency_ms: 1, error: "timeout after 3000ms" },
         waha: { status: "down", latency_ms: 1, error: "http_401" },
+        worker: { status: "down", latency_ms: 1, error: "fetch failed" },
+        dominio: { status: "down", latency_ms: 1, error: "http_502" },
       }),
       AGORA,
     );
     expect(r.problemas).toEqual([
       "Redis não responde (timeout after 3000ms).",
       "WAHA não responde (http_401).",
+      "Worker do agente não responde (fetch failed). Ninguém está respondendo os pacientes.",
+      "O domínio público não responde (http_502). Webhook da Meta e acesso à tela podem estar fora.",
     ]);
   });
 
-  it("sessão fora há menos de 10 min é oscilação; há 10 min ou mais é queda", () => {
+  it("worker caído com job_queue vazia: os eventos parados denunciam", () => {
+    const r = avaliar(leituras({ eventosParados: { quantidade: 4, maisAntigo: minutosAtras(18) } }), AGORA);
+    expect(r.problemas).toEqual([
+      "Mensagens de pacientes sem processar: 4 evento(s) parado(s) há 18 min. O worker pode estar fora do ar.",
+    ]);
+  });
+
+  it("sessão: < 10 min é oscilação; 10 min a 24 h é queda; > 24 h já foi avisada e não mascara a próxima", () => {
     const r = avaliar(
       leituras({
         sessoes: [
           { provider: "waha", status: "STARTING", desde: minutosAtras(9) },
-          { provider: "waha", status: "SCAN_QR_CODE", desde: minutosAtras(42) },
+          { provider: "meta_cloud", status: "FAILED", desde: minutosAtras(42) },
+          { provider: "waha", status: "SCAN_QR_CODE", desde: minutosAtras(60 * 24 * 3) },
         ],
       }),
       AGORA,
     );
-    expect(r.problemas).toEqual(["WhatsApp (waha) fora do ar há 42 min: SCAN_QR_CODE."]);
+    expect(r.problemas).toEqual(["WhatsApp (meta_cloud) fora do ar há 42 min: FAILED."]);
   });
 
-  it("fila parada e jobs mortos viram linhas legíveis", () => {
+  it("fila de jobs parada e avisos críticos recentes viram linhas legíveis", () => {
     const r = avaliar(
-      leituras({ filaParada: { quantidade: 3, maisAntiga: minutosAtras(25) }, jobsMortos: 2 }),
+      leituras({ filaParada: { quantidade: 3, maisAntigo: minutosAtras(25) }, avisosRecentes: 2 }),
       AGORA,
     );
     expect(r.problemas).toEqual([
       "Fila do agente parada: 3 job(s) esperando há 25 min. O worker pode estar fora do ar.",
-      "2 job(s) morto(s) sem resolver na Central (Agente de IA → Alertas).",
+      "2 aviso(s) crítico(s) novo(s) na Central na última hora (trabalho que morreu ou mensagem travada). Ver Agente de IA → Alertas.",
     ]);
   });
 
   it("banco de pé mas leitura falhou → diz que não conseguiu ler (não finge que está tudo bem)", () => {
-    const r = avaliar(leituras({ sessoes: null, filaParada: null, jobsMortos: null }), AGORA);
+    const r = avaliar(
+      leituras({ sessoes: null, eventosParados: null, filaParada: null, avisosRecentes: null }),
+      AGORA,
+    );
     expect(r.saudavel).toBe(false);
-    expect(r.problemas).toHaveLength(3);
+    expect(r.problemas).toHaveLength(4);
   });
 });
 
-describe("avisar", () => {
+describe("comNovaTentativa", () => {
+  it("down e depois ok → ok (restart de segundos não vira e-mail)", async () => {
+    const medir = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "down", latency_ms: 1, error: "x" })
+      .mockResolvedValueOnce(OK);
+    expect(await comNovaTentativa(medir, 0)).toEqual(OK);
+    expect(medir).toHaveBeenCalledTimes(2);
+  });
+
+  it("ok na primeira não mede de novo", async () => {
+    const medir = vi.fn().mockResolvedValue(OK);
+    await comNovaTentativa(medir, 0);
+    expect(medir).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sondarHttp", () => {
+  const responde = (status: number) =>
+    vi.fn(async () => new Response(null, { status })) as unknown as typeof fetch;
+
+  it("sem URL → não se aplica", async () => {
+    expect((await sondarHttp("", () => true)).status).toBe("degraded");
+  });
+
+  it("307 do domínio conta como de pé; 502 não", async () => {
+    expect((await sondarHttp("https://x", (s) => s < 500, responde(307))).status).toBe("ok");
+    expect(await sondarHttp("https://x", (s) => s < 500, responde(502))).toMatchObject({
+      status: "down",
+      error: "http_502",
+    });
+  });
+
+  it("erro de rede → down, nunca lança", async () => {
+    const quebra = vi.fn(async () => {
+      throw new Error("fetch failed");
+    }) as unknown as typeof fetch;
+    expect(await sondarHttp("http://worker:8787/healthz", (s) => s === 200, quebra)).toMatchObject({
+      status: "down",
+      error: "fetch failed",
+    });
+  });
+});
+
+describe("urlDePing / avisar", () => {
   function fetcherQueResponde(okStatus = true) {
     return vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
       new Response("OK", { status: okStatus ? 200 : 500 }),
     );
   }
+
+  it("URL mal digitada (sem https://) é inválida e não lança", async () => {
+    expect(urlDePing("hc-ping.com/abc")).toBeNull();
+    expect(urlDePing("ftp://x/y")).toBeNull();
+    const f = fetcherQueResponde();
+    expect(await avisar("hc-ping.com/abc", { saudavel: true, problemas: [] }, f as unknown as typeof fetch)).toBe(
+      "url_invalida",
+    );
+    expect(f).not.toHaveBeenCalled();
+  });
 
   it("sem URL não chama ninguém", async () => {
     const f = fetcherQueResponde();
@@ -122,22 +206,25 @@ describe("avisar", () => {
     expect(f.mock.calls[0]![0]).toBe("https://hc-ping.com/abc");
   });
 
-  it("com problema → pinga /fail com a lista no corpo (e tolera barra final na URL)", async () => {
+  it("com problema → /fail no caminho (com barra final e com query), lista no corpo", async () => {
     const f = fetcherQueResponde();
-    await avisar(
-      "https://hc-ping.com/abc/",
-      { saudavel: false, problemas: ["Redis não responde.", "WAHA não responde."] },
-      f as unknown as typeof fetch,
-    );
+    const problema = { saudavel: false, problemas: ["Redis não responde.", "WAHA não responde."] };
+    await avisar("https://hc-ping.com/abc/", problema, f as unknown as typeof fetch);
+    await avisar("https://hc-ping.com/key/slug?create=1", problema, f as unknown as typeof fetch);
     expect(f.mock.calls[0]![0]).toBe("https://hc-ping.com/abc/fail");
+    expect(f.mock.calls[1]![0]).toBe("https://hc-ping.com/key/slug/fail?create=1");
     expect(f.mock.calls[0]![1]!.body).toBe("Redis não responde.\nWAHA não responde.");
   });
 
   it("serviço fora ou erro de rede → 'falhou', nunca lança", async () => {
-    expect(await avisar("https://x/y", { saudavel: true, problemas: [] }, fetcherQueResponde(false) as unknown as typeof fetch)).toBe("falhou");
+    expect(
+      await avisar("https://x/y", { saudavel: true, problemas: [] }, fetcherQueResponde(false) as unknown as typeof fetch),
+    ).toBe("falhou");
     const quebra = vi.fn(async () => {
       throw new Error("ECONNRESET");
     });
-    expect(await avisar("https://x/y", { saudavel: true, problemas: [] }, quebra as unknown as typeof fetch)).toBe("falhou");
+    expect(await avisar("https://x/y", { saudavel: true, problemas: [] }, quebra as unknown as typeof fetch)).toBe(
+      "falhou",
+    );
   });
 });

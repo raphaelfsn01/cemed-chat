@@ -63,7 +63,15 @@ const schema = z.object({
    * `<url>/fail` com a lista de problemas quando não está. Vazio: a vigia mede
    * e loga, mas ninguém é avisado. Ver docs/runbooks/alertas-de-queda.md.
    */
-  ALERTA_PING_URL: z.union([z.literal(""), z.string().url()]).optional().default(""),
+  // Sem `.url()` de propósito: uma URL mal digitada numa variável OPCIONAL de
+  // alerta não pode derrubar o boot (mesmo critério do SUPPORT_EMAIL). A vigia
+  // valida e o aviso de boot abaixo denuncia.
+  ALERTA_PING_URL: z.string().optional().default(""),
+  /**
+   * `/healthz` do worker do agente, sondado pela vigia. No compose de produção
+   * é `http://worker:8787/healthz`. Vazio = não sonda (deploy sem worker).
+   */
+  WORKER_HEALTH_URL: z.string().optional().default(""),
 
   // Encryption keys (pgcrypto)
   CPF_ENCRYPTION_KEY: required("CPF_ENCRYPTION_KEY"),
@@ -251,6 +259,11 @@ if (!env.ALERTA_PING_URL) {
   console.warn(
     "[env] No ALERTA_PING_URL — the vigia cron measures but alerts nobody when the system goes down. " +
       "See docs/runbooks/alertas-de-queda.md.",
+  );
+} else if (!/^https?:\/\/\S+$/.test(env.ALERTA_PING_URL.trim())) {
+  console.warn(
+    "[env] ALERTA_PING_URL is not a valid http(s) URL — the vigia cron will alert nobody. " +
+      "Expected something like https://hc-ping.com/<uuid>.",
   );
 }
 

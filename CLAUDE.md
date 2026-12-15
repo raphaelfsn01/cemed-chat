@@ -242,7 +242,8 @@ operar a produção, valem estes fatos (levantados em 2026-10-20):
   (chave, `backup.env`, cron) só com OK do Raphael; o próximo restore trimestral
   vence em ~20/01/2027.
 - **Alerta de queda:** a rota `/api/v1/cron/vigia` (5 em 5 min no `scheduler`) mede
-  banco, Redis, WAHA, sessões de WhatsApp, fila do agente e jobs mortos, e pinga o
+  banco, Redis, WAHA, worker, domínio público, sessões de WhatsApp, filas do agente e
+  avisos críticos recentes da Central, e pinga o
   `ALERTA_PING_URL` (healthchecks.io): sucesso ou `/fail` com a lista. Se o servidor
   cair, o ping para e o serviço avisa pela ausência. Vazio, ninguém é avisado.
   Runbook: `docs/runbooks/alertas-de-queda.md`.

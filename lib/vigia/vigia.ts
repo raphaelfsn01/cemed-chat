@@ -8,15 +8,21 @@
  *
  * Como funciona:
  *   1. o `scheduler` chama `/api/v1/cron/vigia` a cada 5 min;
- *   2. `coletarLeituras` mede banco, Redis, WAHA, sessões de WhatsApp, a fila do
- *      agente e os jobs mortos ainda abertos na Central;
+ *   2. a rota mede banco, Redis, WAHA, worker, domínio público, sessões de
+ *      WhatsApp, a fila de eventos e a de jobs do agente, e os avisos críticos
+ *      recentes da Central;
  *   3. `avaliar` (pura) transforma as leituras numa lista de problemas;
  *   4. `avisar` pinga o `ALERTA_PING_URL` (healthchecks.io ou compatível):
  *      sucesso quando está tudo bem, `/fail` com a lista quando não está.
  *
  * O ping é um "homem-morto": se a máquina, o app ou o scheduler caírem, o ping
- * para de chegar e o healthchecks.io avisa pela ausência. Por isso a vigia não
- * precisa (nem tenta) detectar a própria queda.
+ * para de chegar e o healthchecks.io avisa pela ausência.
+ *
+ * O healthchecks.io só manda e-mail na TRANSIÇÃO (de verde para vermelho). Um
+ * problema que fica vermelho para sempre mascara a próxima queda: o e-mail dela
+ * não sai. Por isso o que depende de um humano (aviso na Central, sessão que
+ * ninguém reconectou) só conta enquanto é RECENTE — ver as janelas abaixo. A
+ * infraestrutura fora do ar conta sempre: ela não pode ficar "conhecida".
  *
  * O que sai para o serviço externo: só contagens, status e minutos. Nunca nome
  * de contato, número, texto de mensagem nem nome de sessão.
@@ -30,12 +36,29 @@ import type { createAdminClient } from "@/lib/supabase/admin";
 
 /** Sessão fora de WORKING por menos que isso é oscilação, não queda. */
 export const SESSAO_FORA_TOLERANCIA_MS = 10 * 60 * 1000;
+/**
+ * Sessão fora há mais que isso já foi avisada (o e-mail saiu na transição) e
+ * para de contar, para não mascarar a próxima queda. Ex.: o número de teste do
+ * WAHA desconectado de propósito.
+ */
+export const SESSAO_FORA_JANELA_MS = 24 * 60 * 60 * 1000;
 
-/** Job vencido há mais que isso sem ser pego = worker parado. O normal é segundos. */
+/** Trabalho vencido há mais que isso sem ser pego = worker parado. O normal é segundos. */
 export const FILA_PARADA_TOLERANCIA_MS = 10 * 60 * 1000;
 
-/** Kinds da Central que significam "trabalho que morreu sem ninguém tratar". */
-export const KINDS_DE_JOB_MORTO = ["job_dead", "event_dead"] as const;
+/** Aviso crítico da Central conta como problema só enquanto é recente. */
+export const AVISO_RECENTE_JANELA_MS = 60 * 60 * 1000;
+
+/** Kinds da Central que significam "trabalho que morreu ou travou". */
+export const KINDS_DE_TRABALHO_MORTO = [
+  "job_dead",
+  "event_dead",
+  "followup_dead",
+  "message_send_stuck",
+] as const;
+
+/** Teto de cada leitura do banco: o "pool travado" de 11/2026 pendurava requisições. */
+export const LEITURA_TIMEOUT_MS = 5_000;
 
 export interface SessaoForaDoAr {
   provider: string;
@@ -44,14 +67,22 @@ export interface SessaoForaDoAr {
   desde: string;
 }
 
+export interface Parado {
+  quantidade: number;
+  maisAntigo: string | null;
+}
+
 export interface Leituras {
   banco: Check;
   redis: Check;
   waha: Check;
+  worker: Check;
+  dominio: Check;
   /** null = não foi possível ler (o banco caiu no meio, por exemplo). */
   sessoes: SessaoForaDoAr[] | null;
-  filaParada: { quantidade: number; maisAntiga: string | null } | null;
-  jobsMortos: number | null;
+  eventosParados: Parado | null;
+  filaParada: Parado | null;
+  avisosRecentes: number | null;
 }
 
 export interface Resultado {
@@ -67,53 +98,65 @@ function minutosDesde(iso: string, agora: Date): number {
   return Math.floor((agora.getTime() - new Date(iso).getTime()) / 60_000);
 }
 
+function haQuanto(p: Parado, agora: Date): string {
+  return p.maisAntigo ? ` há ${minutosDesde(p.maisAntigo, agora)} min` : "";
+}
+
 /** Leituras → problemas. Pura: o teste exercita a regra sem banco nem rede. */
 export function avaliar(l: Leituras, agora: Date): Resultado {
   const problemas: string[] = [];
   const bancoFora = l.banco.status === "down";
 
-  if (bancoFora) {
-    problemas.push(`Banco: a API do Supabase não responde${motivo(l.banco)}.`);
+  if (bancoFora) problemas.push(`Banco: a API do Supabase não responde${motivo(l.banco)}.`);
+  if (l.redis.status === "down") problemas.push(`Redis não responde${motivo(l.redis)}.`);
+  if (l.waha.status === "down") problemas.push(`WAHA não responde${motivo(l.waha)}.`);
+  if (l.worker.status === "down") {
+    problemas.push(`Worker do agente não responde${motivo(l.worker)}. Ninguém está respondendo os pacientes.`);
   }
-  if (l.redis.status === "down") {
-    problemas.push(`Redis não responde${motivo(l.redis)}.`);
-  }
-  if (l.waha.status === "down") {
-    problemas.push(`WAHA não responde${motivo(l.waha)}.`);
+  if (l.dominio.status === "down") {
+    problemas.push(`O domínio público não responde${motivo(l.dominio)}. Webhook da Meta e acesso à tela podem estar fora.`);
   }
 
   // Com o banco fora, as leituras abaixo falham todas pela mesma causa, que já
   // foi dita acima. Repetir só aumentaria o e-mail.
-  if (!bancoFora) {
-    if (l.sessoes === null) {
-      problemas.push("Não consegui ler o status das sessões de WhatsApp.");
-    } else {
-      for (const s of l.sessoes) {
-        const min = minutosDesde(s.desde, agora);
-        if (min * 60_000 >= SESSAO_FORA_TOLERANCIA_MS) {
-          problemas.push(`WhatsApp (${s.provider}) fora do ar há ${min} min: ${s.status}.`);
-        }
+  if (bancoFora) return { saudavel: false, problemas };
+
+  if (l.sessoes === null) {
+    problemas.push("Não consegui ler o status das sessões de WhatsApp.");
+  } else {
+    for (const s of l.sessoes) {
+      const ms = agora.getTime() - new Date(s.desde).getTime();
+      if (ms >= SESSAO_FORA_TOLERANCIA_MS && ms < SESSAO_FORA_JANELA_MS) {
+        problemas.push(`WhatsApp (${s.provider}) fora do ar há ${minutosDesde(s.desde, agora)} min: ${s.status}.`);
       }
     }
+  }
 
-    if (l.filaParada === null) {
-      problemas.push("Não consegui ler a fila do agente.");
-    } else if (l.filaParada.quantidade > 0) {
-      const min = l.filaParada.maisAntiga ? minutosDesde(l.filaParada.maisAntiga, agora) : null;
-      problemas.push(
-        `Fila do agente parada: ${l.filaParada.quantidade} job(s) esperando` +
-          (min !== null ? ` há ${min} min` : "") +
-          ". O worker pode estar fora do ar.",
-      );
-    }
+  if (l.eventosParados === null) {
+    problemas.push("Não consegui ler a fila de eventos do agente.");
+  } else if (l.eventosParados.quantidade > 0) {
+    problemas.push(
+      `Mensagens de pacientes sem processar: ${l.eventosParados.quantidade} evento(s) parado(s)` +
+        `${haQuanto(l.eventosParados, agora)}. O worker pode estar fora do ar.`,
+    );
+  }
 
-    if (l.jobsMortos === null) {
-      problemas.push("Não consegui ler os avisos da Central.");
-    } else if (l.jobsMortos > 0) {
-      problemas.push(
-        `${l.jobsMortos} job(s) morto(s) sem resolver na Central (Agente de IA → Alertas).`,
-      );
-    }
+  if (l.filaParada === null) {
+    problemas.push("Não consegui ler a fila do agente.");
+  } else if (l.filaParada.quantidade > 0) {
+    problemas.push(
+      `Fila do agente parada: ${l.filaParada.quantidade} job(s) esperando` +
+        `${haQuanto(l.filaParada, agora)}. O worker pode estar fora do ar.`,
+    );
+  }
+
+  if (l.avisosRecentes === null) {
+    problemas.push("Não consegui ler os avisos da Central.");
+  } else if (l.avisosRecentes > 0) {
+    problemas.push(
+      `${l.avisosRecentes} aviso(s) crítico(s) novo(s) na Central na última hora ` +
+        "(trabalho que morreu ou mensagem travada). Ver Agente de IA → Alertas.",
+    );
   }
 
   return { saudavel: problemas.length === 0, problemas };
@@ -121,24 +164,45 @@ export function avaliar(l: Leituras, agora: Date): Resultado {
 
 type Admin = ReturnType<typeof createAdminClient>;
 
+function sinal(): AbortSignal {
+  return AbortSignal.timeout(LEITURA_TIMEOUT_MS);
+}
+
 export async function lerSessoesForaDoAr(admin: Admin): Promise<SessaoForaDoAr[] | null> {
   const { data, error } = await admin
     .from("channel_sessions")
     .select("provider, status, last_status_change_at")
     .is("archived_at", null)
-    .neq("status", "WORKING");
+    .neq("status", "WORKING")
+    .abortSignal(sinal());
   if (error || !data) return null;
-  return data.map((s) => ({
-    provider: s.provider,
-    status: s.status,
-    desde: s.last_status_change_at,
-  }));
+  return data.map((s) => ({ provider: s.provider, status: s.status, desde: s.last_status_change_at }));
 }
 
-export async function lerFilaParada(
-  admin: Admin,
-  agora: Date,
-): Promise<Leituras["filaParada"]> {
+/**
+ * Eventos de despacho do agente que ninguém pegou. Mesmo predicado do claim do
+ * drain (`lib/agent-engine/edge/crm/drain.ts`), que roda DENTRO do worker: se o
+ * worker cai, é aqui que o trabalho empilha. A `job_queue` fica vazia, porque
+ * quem cria os jobs é o próprio drain.
+ */
+export async function lerEventosParados(admin: Admin, agora: Date): Promise<Parado | null> {
+  const limite = new Date(agora.getTime() - FILA_PARADA_TOLERANCIA_MS).toISOString();
+  const { data, count, error } = await admin
+    .from("event_log")
+    .select("created_at", { count: "exact" })
+    .eq("event_type", "ai_agent.dispatch_requested")
+    .eq("status", "pending")
+    .or(`next_attempt_at.is.null,next_attempt_at.lte.${limite}`)
+    .lte("created_at", limite)
+    .order("created_at", { ascending: true })
+    .limit(1)
+    .abortSignal(sinal());
+  if (error) return null;
+  return { quantidade: count ?? 0, maisAntigo: data?.[0]?.created_at ?? null };
+}
+
+/** Jobs vencidos que nenhum worker pegou (`run_after = infinity`, retidos, ficam fora). */
+export async function lerFilaParada(admin: Admin, agora: Date): Promise<Parado | null> {
   const limite = new Date(agora.getTime() - FILA_PARADA_TOLERANCIA_MS).toISOString();
   const { data, count, error } = await admin
     .from("job_queue")
@@ -146,17 +210,21 @@ export async function lerFilaParada(
     .eq("status", "pending")
     .lte("run_after", limite)
     .order("run_after", { ascending: true })
-    .limit(1);
+    .limit(1)
+    .abortSignal(sinal());
   if (error) return null;
-  return { quantidade: count ?? 0, maisAntiga: data?.[0]?.run_after ?? null };
+  return { quantidade: count ?? 0, maisAntigo: data?.[0]?.run_after ?? null };
 }
 
-export async function lerJobsMortos(admin: Admin): Promise<number | null> {
+export async function lerAvisosRecentes(admin: Admin, agora: Date): Promise<number | null> {
+  const desde = new Date(agora.getTime() - AVISO_RECENTE_JANELA_MS).toISOString();
   const { count, error } = await admin
     .from("agent_inbox_items")
     .select("id", { count: "exact", head: true })
     .eq("status", "open")
-    .in("kind", [...KINDS_DE_JOB_MORTO]);
+    .in("kind", [...KINDS_DE_TRABALHO_MORTO])
+    .gte("created_at", desde)
+    .abortSignal(sinal());
   if (error) return null;
   return count ?? 0;
 }
@@ -170,22 +238,76 @@ export async function semLancar<T>(f: () => Promise<T | null>): Promise<T | null
   }
 }
 
-export type ResultadoDoAviso = "enviado" | "sem_url" | "falhou";
+/** Mede de novo depois de uma espera quando deu `down`: um restart de segundos não vira e-mail. */
+export async function comNovaTentativa(
+  medir: () => Promise<Check>,
+  esperaMs: number,
+): Promise<Check> {
+  const primeira = await medir();
+  if (primeira.status !== "down") return primeira;
+  await new Promise((r) => setTimeout(r, esperaMs));
+  return medir();
+}
 
 /**
- * Pinga o serviço de alerta. Sucesso → a URL; problema → `<url>/fail` com a lista
- * no corpo (o healthchecks.io mostra o corpo no e-mail). Nunca lança.
+ * Sonda HTTP genérica (worker, domínio). `aceita` decide quais status contam
+ * como de pé. Sem URL, a sonda não se aplica (`degraded`, que não é problema).
+ */
+export async function sondarHttp(
+  url: string,
+  aceita: (status: number) => boolean,
+  fetcher: typeof fetch = fetch,
+): Promise<Check> {
+  const t0 = Date.now();
+  if (!url) return { status: "degraded", latency_ms: 0, error: "not_configured" };
+  try {
+    const res = await fetcher(url, {
+      redirect: "manual",
+      cache: "no-store",
+      signal: AbortSignal.timeout(5_000),
+    });
+    return aceita(res.status)
+      ? { status: "ok", latency_ms: Date.now() - t0 }
+      : { status: "down", latency_ms: Date.now() - t0, error: `http_${res.status}` };
+  } catch (e) {
+    return {
+      status: "down",
+      latency_ms: Date.now() - t0,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+/** A URL de ping, se for válida (http/https). Uma URL mal digitada não pode derrubar nada. */
+export function urlDePing(bruta: string): URL | null {
+  if (!bruta.trim()) return null;
+  try {
+    const u = new URL(bruta.trim());
+    return u.protocol === "https:" || u.protocol === "http:" ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+export type ResultadoDoAviso = "enviado" | "sem_url" | "url_invalida" | "falhou";
+
+/**
+ * Pinga o serviço de alerta. Sucesso → a URL; problema → `<url>/fail` (no
+ * caminho, preservando a query) com a lista no corpo, que o healthchecks.io
+ * mostra no e-mail. Nunca lança.
  */
 export async function avisar(
-  url: string,
+  bruta: string,
   resultado: Resultado,
   fetcher: typeof fetch = fetch,
 ): Promise<ResultadoDoAviso> {
-  if (!url) return "sem_url";
-  const destino = resultado.saudavel ? url : `${url.replace(/\/+$/, "")}/fail`;
+  if (!bruta.trim()) return "sem_url";
+  const url = urlDePing(bruta);
+  if (!url) return "url_invalida";
+  if (!resultado.saudavel) url.pathname = `${url.pathname.replace(/\/+$/, "")}/fail`;
   const corpo = resultado.saudavel ? "ok" : resultado.problemas.join("\n");
   try {
-    const res = await fetcher(destino, {
+    const res = await fetcher(url.toString(), {
       method: "POST",
       headers: { "Content-Type": "text/plain; charset=utf-8" },
       body: corpo,

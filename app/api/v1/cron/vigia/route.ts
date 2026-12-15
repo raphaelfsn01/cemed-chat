@@ -23,24 +23,29 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import {
   avaliar,
   avisar,
+  comNovaTentativa,
+  lerAvisosRecentes,
+  lerEventosParados,
   lerFilaParada,
-  lerJobsMortos,
   lerSessoesForaDoAr,
   semLancar,
+  sondarHttp,
   type Leituras,
 } from "@/lib/vigia/vigia";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/** Uma falha isolada do banco (um 503 de um segundo) não deve virar e-mail. */
+/** Um restart de segundos (deploy, update.sh) não deve virar e-mail. */
 const ESPERA_ANTES_DE_REPETIR_MS = 5_000;
 
-async function medirBanco() {
-  const primeira = await checkSupabase();
-  if (primeira.status !== "down") return primeira;
-  await new Promise((r) => setTimeout(r, ESPERA_ANTES_DE_REPETIR_MS));
-  return checkSupabase();
+/**
+ * O domínio público só é sondado quando é https: em dev ele é localhost, e
+ * localhost de dentro do contêiner seria o próprio app (falso verde).
+ * Qualquer resposta abaixo de 500 conta como de pé (o esperado é 307 → login).
+ */
+function urlDoDominio(): string {
+  return env.NEXT_PUBLIC_APP_URL.startsWith("https://") ? env.NEXT_PUBLIC_APP_URL : "";
 }
 
 async function handle(req: NextRequest): Promise<Response> {
@@ -50,17 +55,35 @@ async function handle(req: NextRequest): Promise<Response> {
   }
 
   const agora = new Date();
-  const [banco, redis, waha] = await Promise.all([medirBanco(), checkRedis(), checkWaha()]);
+  const tentar = (m: () => Promise<Leituras["banco"]>) => comNovaTentativa(m, ESPERA_ANTES_DE_REPETIR_MS);
+  const [banco, redis, waha, worker, dominio] = await Promise.all([
+    tentar(checkSupabase),
+    tentar(checkRedis),
+    tentar(checkWaha),
+    tentar(() => sondarHttp(env.WORKER_HEALTH_URL, (s) => s === 200)),
+    tentar(() => sondarHttp(urlDoDominio(), (s) => s < 500)),
+  ]);
 
-  let leituras: Leituras = { banco, redis, waha, sessoes: null, filaParada: null, jobsMortos: null };
+  let leituras: Leituras = {
+    banco,
+    redis,
+    waha,
+    worker,
+    dominio,
+    sessoes: null,
+    eventosParados: null,
+    filaParada: null,
+    avisosRecentes: null,
+  };
   if (banco.status !== "down") {
     const admin = createAdminClient();
-    const [sessoes, filaParada, jobsMortos] = await Promise.all([
+    const [sessoes, eventosParados, filaParada, avisosRecentes] = await Promise.all([
       semLancar(() => lerSessoesForaDoAr(admin)),
+      semLancar(() => lerEventosParados(admin, agora)),
       semLancar(() => lerFilaParada(admin, agora)),
-      semLancar(() => lerJobsMortos(admin)),
+      semLancar(() => lerAvisosRecentes(admin, agora)),
     ]);
-    leituras = { ...leituras, sessoes, filaParada, jobsMortos };
+    leituras = { ...leituras, sessoes, eventosParados, filaParada, avisosRecentes };
   }
 
   const resultado = avaliar(leituras, agora);
@@ -69,8 +92,8 @@ async function handle(req: NextRequest): Promise<Response> {
   if (!resultado.saudavel) {
     logger.warn("[vigia] problemas encontrados", { problemas: resultado.problemas, aviso, requestId });
   }
-  if (aviso === "falhou") {
-    logger.error("[vigia] não consegui avisar o serviço de alerta", { requestId });
+  if (aviso === "falhou" || aviso === "url_invalida") {
+    logger.error("[vigia] não consegui avisar o serviço de alerta", { aviso, requestId });
   }
 
   return ok({ ...resultado, aviso }, { requestId });
