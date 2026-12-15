@@ -111,6 +111,20 @@ describe("avaliar", () => {
     expect(r.problemas).toEqual(["WhatsApp (meta_cloud) fora do ar há 42 min: FAILED."]);
   });
 
+  it("várias sessões no mesmo status viram uma linha só, com a mais antiga", () => {
+    const r = avaliar(
+      leituras({
+        sessoes: [
+          { provider: "waha", status: "STARTING", desde: minutosAtras(30) },
+          { provider: "waha", status: "STARTING", desde: minutosAtras(90) },
+          { provider: "waha", status: "STARTING", desde: minutosAtras(50) },
+        ],
+      }),
+      AGORA,
+    );
+    expect(r.problemas).toEqual(["WhatsApp (waha): 3 sessões fora do ar em STARTING, a mais antiga há 90 min."]);
+  });
+
   it("fila de jobs parada e avisos críticos recentes viram linhas legíveis", () => {
     const r = avaliar(
       leituras({ filaParada: { quantidade: 3, maisAntigo: minutosAtras(25) }, avisosRecentes: 2 }),

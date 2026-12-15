@@ -124,11 +124,27 @@ export function avaliar(l: Leituras, agora: Date): Resultado {
   if (l.sessoes === null) {
     problemas.push("Não consegui ler o status das sessões de WhatsApp.");
   } else {
+    // Agrupadas por canal + status: 13 sessões abandonadas em STARTING viravam 13
+    // linhas iguais no e-mail (visto na prova local de 15/12).
+    const grupos = new Map<string, { provider: string; status: string; n: number; maisAntigo: string }>();
     for (const s of l.sessoes) {
       const ms = agora.getTime() - new Date(s.desde).getTime();
-      if (ms >= SESSAO_FORA_TOLERANCIA_MS && ms < SESSAO_FORA_JANELA_MS) {
-        problemas.push(`WhatsApp (${s.provider}) fora do ar há ${minutosDesde(s.desde, agora)} min: ${s.status}.`);
+      if (ms < SESSAO_FORA_TOLERANCIA_MS || ms >= SESSAO_FORA_JANELA_MS) continue;
+      const chave = `${s.provider}|${s.status}`;
+      const g = grupos.get(chave);
+      if (!g) grupos.set(chave, { provider: s.provider, status: s.status, n: 1, maisAntigo: s.desde });
+      else {
+        g.n += 1;
+        if (s.desde < g.maisAntigo) g.maisAntigo = s.desde;
       }
+    }
+    for (const g of grupos.values()) {
+      const min = minutosDesde(g.maisAntigo, agora);
+      problemas.push(
+        g.n === 1
+          ? `WhatsApp (${g.provider}) fora do ar há ${min} min: ${g.status}.`
+          : `WhatsApp (${g.provider}): ${g.n} sessões fora do ar em ${g.status}, a mais antiga há ${min} min.`,
+      );
     }
   }
 
