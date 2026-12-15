@@ -138,6 +138,7 @@ services:
         */5 * * * * curl -fsS -m25 -H "Authorization: Bearer $$CRON_BEARER" "http://app:3000/api/v1/cron/storage-redaction?limit=50" >/dev/null 2>&1
         */5 * * * * curl -fsS -m25 -H "Authorization: Bearer $$CRON_BEARER" http://app:3000/api/v1/cron/snooze-watcher >/dev/null 2>&1
         */5 * * * * curl -fsS -m25 -H "Authorization: Bearer $$CRON_BEARER" http://app:3000/api/v1/cron/attendant-heartbeat >/dev/null 2>&1
+        */5 * * * * curl -fsS -m40 -H "Authorization: Bearer $$CRON_BEARER" http://app:3000/api/v1/cron/vigia >/dev/null 2>&1
         */15 * * * * curl -fsS -m60 -H "Authorization: Bearer $$CRON_BEARER" http://app:3000/api/v1/cron/risk-watcher >/dev/null 2>&1
         0 12 * * * curl -fsS -m60 -H "Authorization: Bearer $$CRON_BEARER" http://app:3000/api/v1/cron/lgpd-sla-watcher >/dev/null 2>&1
         30 3 * * * curl -fsS -m120 -H "Authorization: Bearer $$CRON_BEARER" http://app:3000/api/v1/cron/kb-conversations-batch >/dev/null 2>&1
