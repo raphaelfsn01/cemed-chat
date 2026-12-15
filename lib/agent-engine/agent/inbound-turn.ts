@@ -766,7 +766,9 @@ export async function runAgentTurn(
     // Emergência relatada para a equipe: o assistente não responde (regra dura 2), mas
     // avisa a Central para alguém responder já. Ver emergencia-em-handoff.ts. Falha aqui
     // nunca muda o desfecho do turno, que continua pulado.
-    if (job.kind === 'inbound_turn') {
+    // Job reagendado (`reschedule_of`, fora da janela) roda horas depois sobre a mesma
+    // mensagem: não é emergência "agora", e o aviso diria "responder agora".
+    if (job.kind === 'inbound_turn' && !('reschedule_of' in (job.payload ?? {}))) {
       try {
         const r = await alertarEmergenciaEmHandoff(pool, {
           tenantId,

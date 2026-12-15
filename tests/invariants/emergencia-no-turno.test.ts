@@ -353,11 +353,15 @@ describe("emergência em conversa já transferida — só aviso na Central", () 
     expect(avisos[0]).toMatchObject({ kind: "other", severity: "critical" });
     expect(avisos[0]!.body).toContain("192");
     expect(avisos[0]!.body).not.toContain("dor no peito");
+    // o nome do contato vai no corpo: a equipe precisa saber qual conversa abrir
+    expect(avisos[0]!.body).toContain("Paciente Fictício");
     // `kind = 'other'`: o aviso de handoff (dedup por contato) não é tocado.
     expect(await avisosDeHandoff()).toEqual([]);
   });
 
   it("o paciente repete o relato → continua um aviso só (dedup de 3 h)", async () => {
+    // A 2ª frase TEM de ser emergência, senão o teste passaria sem provar o dedup.
+    expect(m.emergency.detectMedicalEmergency("socorro, estou com falta de ar")).not.toBeNull();
     await rodaTurno("Estou com uma dor no peito muito forte agora");
     await rodaTurno("socorro, estou com falta de ar");
     expect(await avisosDeEmergenciaEmHandoff()).toHaveLength(1);
@@ -368,6 +372,33 @@ describe("emergência em conversa já transferida — só aviso na Central", () 
     const avisos = await avisosDeEmergenciaEmHandoff();
     expect(avisos).toHaveLength(1);
     expect(avisos[0]!.body).toContain("CVV 188");
+  });
+
+  it("áudio transcrito com o relato (body vazio) também abre o aviso", async () => {
+    await pool.query(
+      `update messages set type = 'audio', body = null, media_derived_text = $3 where organization_id = $1 and id = $2`,
+      [ORG, MSG, "estou com uma dor no peito muito forte agora"],
+    );
+    try {
+      await pool.query("update job_queue set status = 'done' where status = 'pending'");
+      const { job } = await m.queue.enqueueJob(pool, ORG, {
+        kind: "inbound_turn",
+        leadId: CONTACT,
+        payload: { conversation_id: CONV, contact_id: CONTACT, channel_session_id: SESSION, inbound_message_id: MSG, crm_event_id: EVENTO },
+        maxAttempts: 1,
+      });
+      const [claimed] = await m.queue.claimJobs(pool, { workerId: "emg", maxConcurrency: 1 });
+      expect(claimed?.id).toBe(job.id);
+      await montaHandler()(claimed!, pool, { workerId: "emg" });
+      await m.queue.completeJob(pool, claimed!.id, "emg");
+      expect(enviados).toEqual([]);
+      expect(await avisosDeEmergenciaEmHandoff()).toHaveLength(1);
+    } finally {
+      await pool.query(
+        `update messages set type = 'text', body = 'Oi', media_derived_text = null where organization_id = $1 and id = $2`,
+        [ORG, MSG],
+      );
+    }
   });
 
   it("mensagem comum na conversa transferida → nada (o turno segue pulado como antes)", async () => {
