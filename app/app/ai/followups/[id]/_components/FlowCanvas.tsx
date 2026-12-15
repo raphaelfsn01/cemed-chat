@@ -37,6 +37,7 @@ import { useFollowupFlow, type FollowupFlowDetailRow } from "@/hooks/followup/us
 import { NodeConfigPanel } from "./NodeConfigPanel";
 import { EdgeConfigPanel } from "./EdgeConfigPanel";
 import { NodePalette } from "./NodePalette";
+import { DivisoriaPainel } from "@/components/paineis/DivisoriaPainel";
 import { PublishBar } from "./PublishBar";
 import { NODE_VISUALS } from "./nodes/nodeVisuals";
 import { TriggerNode } from "./nodes/TriggerNode";
@@ -240,7 +241,12 @@ function FlowCanvasInner({ flowId, initialData }: Props) {
         <p className="text-xs text-muted-foreground">Toque num passo ou numa ligação para configurar.</p>
       </div>
       <div className="flex flex-1 overflow-hidden">
-        <NodePalette onAdd={onPaletteAdd} className="hidden lg:flex" />
+        {/* Paleta e painel do passo rolam o próprio conteúdo; a alça mora no
+            invólucro fixo de cada um para não rolar junto. */}
+        <div className="relative hidden h-full w-[var(--painel-fluxo-paleta,224px)] max-w-[calc(100%_-_360px)] shrink-0 lg:block">
+          <DivisoriaPainel grupo="fluxo" painel="paleta" lado="direita" label="Redimensionar paleta de passos" />
+          <NodePalette onAdd={onPaletteAdd} className="h-full w-full" />
+        </div>
         <div className="relative h-full flex-1" data-testid="flow-canvas" onDragOver={onDragOver} onDrop={onDrop}>
           <ReactFlow
             nodes={nodes}
@@ -259,24 +265,32 @@ function FlowCanvasInner({ flowId, initialData }: Props) {
           </ReactFlow>
         </div>
 
-        {painelDoPasso && !compacto && (
+        {(painelDoPasso || painelDaConexao) && !compacto && (
           // Docked panel, NOT a modal overlay — the canvas stays fully clickable
           // so switching node selection (or dragging edges) works while it's open.
-          <aside
-            className="h-full w-96 shrink-0 overflow-y-auto border-l border-border bg-surface p-4"
-            data-testid="node-config-sheet"
-          >
-            {painelDoPasso}
-          </aside>
-        )}
-
-        {painelDaConexao && !compacto && (
-          <aside
-            className="h-full w-96 shrink-0 overflow-y-auto border-l border-border bg-surface p-4"
-            data-testid="edge-config-sheet"
-          >
-            {painelDaConexao}
-          </aside>
+          <div className="relative h-full w-[var(--painel-fluxo-config,384px)] max-w-[calc(100%_-_360px)] shrink-0">
+            <DivisoriaPainel
+              grupo="fluxo"
+              painel="config"
+              lado="esquerda"
+              label="Redimensionar painel de configuração"
+            />
+            {painelDoPasso ? (
+              <aside
+                className="h-full w-full overflow-y-auto border-l border-border bg-surface p-4"
+                data-testid="node-config-sheet"
+              >
+                {painelDoPasso}
+              </aside>
+            ) : (
+              <aside
+                className="h-full w-full overflow-y-auto border-l border-border bg-surface p-4"
+                data-testid="edge-config-sheet"
+              >
+                {painelDaConexao}
+              </aside>
+            )}
+          </div>
         )}
       </div>
 

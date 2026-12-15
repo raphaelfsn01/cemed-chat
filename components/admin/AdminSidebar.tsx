@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { DivisoriaPainel } from "@/components/paineis/DivisoriaPainel";
 import {
   Gauge,
   ChatsCircle,
@@ -44,7 +45,8 @@ export function AdminSidebar({ userEmail }: AdminSidebarProps) {
   // Abaixo de `lg` o trilho some e o mesmo menu abre pela `AdminMenuGaveta`,
   // no cabeçalho que o AdminShell só mostra nessa faixa.
   return (
-    <aside className="hidden w-60 shrink-0 flex-col border-r bg-card lg:flex">
+    <aside className="relative hidden w-[var(--painel-adminMenu-menu,240px)] max-w-[calc(100vw_-_600px)] shrink-0 flex-col border-r bg-card lg:flex">
+      <DivisoriaPainel grupo="adminMenu" painel="menu" lado="direita" label="Redimensionar menu lateral" />
       <AdminNav userEmail={userEmail} />
     </aside>
   );

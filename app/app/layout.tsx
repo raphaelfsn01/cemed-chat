@@ -4,6 +4,8 @@ import { isMfaEnrolled, loadAuthUser, requiresMfa, resolveActiveOrg } from "@/li
 import { DEFAULT_VISIBILITY_MODE, type VisibilityMode } from "@/lib/auth/types";
 import { AuthProvider } from "@/hooks/auth/AuthProvider";
 import { AppShell } from "./_components/AppShell";
+import { PaineisProvider } from "@/components/paineis/PaineisProvider";
+import { lerTodasLarguras } from "@/lib/paineis/grupos";
 import { MfaEnrollGate } from "@/components/auth/MfaEnrollGate";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
@@ -69,7 +71,14 @@ export default async function AppLayout({ children }: { children: React.ReactNod
 
   const enrolled = await isMfaEnrolled();
   const needsMfaGate = requiresMfa(activeOrg?.role, user.is_platform_admin);
-  const shell = <AppShell sidebarCollapsed={collapsed}>{children}</AppShell>;
+  // Larguras das colunas redimensionáveis (menu, inbox, construtor de fluxos),
+  // lidas aqui para já virem no HTML — sem a coluna pular na hidratação.
+  const larguras = lerTodasLarguras((nome) => store.get(nome)?.value);
+  const shell = (
+    <PaineisProvider iniciais={larguras}>
+      <AppShell sidebarCollapsed={collapsed}>{children}</AppShell>
+    </PaineisProvider>
+  );
 
   return (
     <AuthProvider user={user} activeOrg={activeOrg}>

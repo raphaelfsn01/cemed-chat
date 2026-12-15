@@ -21,7 +21,7 @@
     "papeis-rotulos.spec.ts",
     "painel-leads-etapa-tags.spec.ts",
     "painel-leads-retencao.spec.ts",
-    "inbox-paineis-redimensionaveis.spec.ts"
+    "paineis-redimensionaveis.spec.ts"
   ],
   "parte2": [
     "agente-novo-e-uso.spec.ts",
