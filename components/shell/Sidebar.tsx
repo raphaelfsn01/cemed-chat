@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { DivisoriaPainel } from "@/components/paineis/DivisoriaPainel";
 import { useTransition } from "react";
 import { ArrowRight, CaretDoubleLeft, CaretDoubleRight, Gear } from "@/lib/ui/icons";
 import { cn } from "@/lib/utils";
@@ -28,9 +29,14 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
     <aside
       className={cn(
         "fixed inset-y-0 left-0 z-30 hidden flex-col border-r bg-card transition-[width] duration-200 lg:flex",
-        collapsed ? "w-16" : "w-60",
+        // Aberto, a largura é a escolhida na alça (padrão 240px); a margem do
+        // conteúdo no AppShell usa a mesma variável.
+        collapsed ? "w-16" : "w-[min(var(--painel-menu-menu,240px),calc(100vw_-_600px))]",
       )}
     >
+      {!collapsed && (
+        <DivisoriaPainel grupo="menu" painel="menu" lado="direita" label="Redimensionar menu lateral" />
+      )}
       <NavegacaoPrincipal collapsed={collapsed} />
     </aside>
   );

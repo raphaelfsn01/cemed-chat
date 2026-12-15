@@ -1,6 +1,7 @@
 "use client";
 import type { ReactNode } from "react";
 import { useSelectedLayoutSegment } from "next/navigation";
+import { DivisoriaPainel } from "@/components/paineis/DivisoriaPainel";
 import { cn } from "@/lib/utils";
 
 /**
@@ -17,10 +18,18 @@ export function InboxColunas({ lista, children }: { lista: ReactNode; children: 
     <div className="flex h-full w-full overflow-hidden">
       <aside
         className={cn(
-          "h-full w-full shrink-0 flex-col border-border md:w-[360px] md:border-r",
+          // A partir de `lg` a largura é a escolhida na alça (padrão 360px).
+          "relative h-full w-full shrink-0 flex-col border-border md:w-[360px] md:border-r lg:w-[var(--painel-adminInbox-lista,360px)] lg:max-w-[calc(100%_-_360px)]",
           conversaAberta ? "hidden md:flex" : "flex",
         )}
       >
+        <DivisoriaPainel
+          grupo="adminInbox"
+          painel="lista"
+          lado="direita"
+          label="Redimensionar lista de conversas"
+          className="hidden lg:block"
+        />
         {lista}
       </aside>
       <div className={cn("min-w-0 flex-1 overflow-hidden", conversaAberta ? "flex" : "hidden md:flex")}>

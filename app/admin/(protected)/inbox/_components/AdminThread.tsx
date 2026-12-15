@@ -5,6 +5,7 @@ import { useAdminConversation } from "@/hooks/useAdminConversation";
 import { MessageBubble } from "@/components/inbox/MessageBubble";
 import { TenantBadge } from "@/components/admin/inbox/TenantBadge";
 import { AdminSidePanel } from "./AdminSidePanel";
+import { DivisoriaPainel } from "@/components/paineis/DivisoriaPainel";
 import { ArrowLeft, CircleNotch, Lock } from "@/lib/ui/icons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -124,7 +125,17 @@ export function AdminThreadClient({ conversationId }: Props) {
       </div>
 
       {/* ── Side panel: coluna a partir de `xl`, gaveta abaixo ── */}
-      <AdminSidePanel data={data} className="hidden xl:flex" />
+      {/* O painel rola o próprio conteúdo; a alça fica neste invólucro fixo
+          para não rolar junto. */}
+      <div className="relative hidden h-full w-[var(--painel-adminInbox-lateral,320px)] max-w-[calc(100%_-_360px)] shrink-0 xl:block">
+        <DivisoriaPainel
+          grupo="adminInbox"
+          painel="lateral"
+          lado="esquerda"
+          label="Redimensionar painel lateral"
+        />
+        <AdminSidePanel data={data} className="w-full" />
+      </div>
       <Sheet open={detalhesAberto} onOpenChange={setDetalhesAberto}>
         <SheetContent
           side="right"

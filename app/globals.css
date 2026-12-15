@@ -419,3 +419,13 @@
     border-color: var(--color-accent);
   }
 }
+
+/* Arrastando a alça de uma coluna (components/paineis/DivisoriaPainel.tsx):
+   sem transição, a coluna acompanha o mouse em vez de vir atrasada (o menu
+   lateral anima `width`/`margin`); o cursor fica de redimensionar mesmo fora
+   da faixa da alça; e o arrasto não seleciona texto. */
+html[data-redimensionando] * {
+  transition: none !important;
+  cursor: col-resize !important;
+  user-select: none !important;
+}

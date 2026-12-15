@@ -31,7 +31,7 @@ export function AppShell({ sidebarCollapsed, children }: AppShellProps) {
         altura da inbox (`InboxLayout`) desconta ESTE padding: mexeu aqui,
         mexa lá.
       */}
-      <div className={cn("flex min-h-screen min-w-0 flex-1 flex-col transition-[margin] duration-200", sidebarCollapsed ? "lg:ml-16" : "lg:ml-60")}>
+      <div className={cn("flex min-h-screen min-w-0 flex-1 flex-col transition-[margin] duration-200", sidebarCollapsed ? "lg:ml-16" : "lg:ml-[min(var(--painel-menu-menu,240px),calc(100vw_-_600px))]")}>
         <TopBar />
         <main className="flex-1 overflow-auto p-4 lg:p-6">{children}</main>
       </div>
