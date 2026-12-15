@@ -1,6 +1,8 @@
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { loadAuthUser, resolveActiveOrg } from "@/lib/auth/server";
 import { InboxLayout } from "@/components/inbox/InboxLayout";
+import { COOKIE_LARGURAS_INBOX, parseLarguras } from "@/lib/inbox/larguras-paineis";
 
 export const dynamic = "force-dynamic";
 
@@ -17,5 +19,8 @@ export default async function InboxPage() {
   }
   // A conversa aberta (`?id=`) é lida pelo próprio InboxLayout via
   // `useSearchParams` — é a URL, e não uma prop, a fonte da verdade.
-  return <InboxLayout />;
+  // Larguras das colunas escolhidas pelo usuário neste navegador: lidas aqui
+  // para já virem no HTML, sem a coluna "pular" depois da hidratação.
+  const larguras = parseLarguras((await cookies()).get(COOKIE_LARGURAS_INBOX)?.value);
+  return <InboxLayout larguras={larguras} />;
 }
