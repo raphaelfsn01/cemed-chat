@@ -376,7 +376,7 @@ não são proibições para a equipe: são o motivo pelo qual a conversa chega e
 |---|---|
 | informa preço, valor ou faixa | o valor muda por procedimento e forma de atendimento; quem informa é a equipe, caso a caso |
 | agenda nem confirma horário | o sistema não tem agenda. Marcar é da recepção, na agenda da clínica |
-| conduz uma urgência | ele orienta SAMU 192 ou pronto-socorro e transfere na hora; responder é da equipe, na frente de tudo |
+| conduz uma urgência | ele orienta SAMU 192 ou pronto-socorro e transfere na hora; responder é da equipe, na frente de tudo. Se a conversa **já estava** com a equipe, ele não responde: abre um aviso crítico em Agente de IA → Alertas para quem está atendendo orientar |
 | pede CPF, carteirinha ou foto de documento | se for necessário, a equipe pede pelo canal apropriado e só o que precisa |
 | dá orientação de saúde | conduta não se passa por WhatsApp — nem por ele, nem por ninguém |
 | usa emoji com paciente | é o tom da clínica; vale manter o mesmo tom no atendimento humano |

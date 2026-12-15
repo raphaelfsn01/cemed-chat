@@ -70,6 +70,7 @@ import {
   prometeTransferencia,
   transferenciaPendente,
 } from './human-handoff';
+import { alertarEmergenciaEmHandoff } from './emergencia-em-handoff';
 import { detectMedicalEmergency, EMERGENCY_MESSAGES } from './medical-emergency';
 import { etiquetaNegocioDoAgente } from '@/lib/leads/agent-tag-sync';
 import { garanteNegocioDoContato } from '@/lib/leads/ensure-active-lead';
@@ -762,6 +763,28 @@ export async function runAgentTurn(
   // qualquer chamada de modelo/CRM. O bot silenciou (bot_silenced_until='infinity', cache
   // do force_human do CRM) e só o humano/CRM libera — o agente nunca reassume (regra dura 2).
   if (await isLeadInHandoff(pool, tenantId, leadId)) {
+    // Emergência relatada para a equipe: o assistente não responde (regra dura 2), mas
+    // avisa a Central para alguém responder já. Ver emergencia-em-handoff.ts. Falha aqui
+    // nunca muda o desfecho do turno, que continua pulado.
+    if (job.kind === 'inbound_turn') {
+      try {
+        const r = await alertarEmergenciaEmHandoff(pool, {
+          tenantId,
+          leadId,
+          conversationId: input.conversationId,
+        });
+        if (r.emergency !== null) {
+          runLog.warn('emergência relatada em conversa já com a equipe — aviso na Central', {
+            emergency_kind: r.emergency,
+            aviso_criado: r.criados,
+          });
+        }
+      } catch (err) {
+        runLog.error('emergência em handoff: não consegui abrir o aviso', {
+          error: (err instanceof Error ? err.message : String(err)).slice(0, 120),
+        });
+      }
+    }
     runLog.info('turno pulado — lead em handoff humano (bot silenciado)', { kind: job.kind });
     return;
   }

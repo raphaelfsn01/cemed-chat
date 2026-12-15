@@ -322,3 +322,59 @@ describe("emergência médica no turno real — ligada por padrão", () => {
     expect(await forceHuman()).toBe(false);
   });
 });
+
+/**
+ * Emergência relatada numa conversa que JÁ está com a equipe (decisão de 15/12/2026):
+ * o assistente não fala no meio do atendimento humano (regra dura 2), mas abre um aviso
+ * crítico na Central. Antes, o turno era pulado em silêncio e ninguém era avisado.
+ */
+describe("emergência em conversa já transferida — só aviso na Central", () => {
+  async function avisosDeEmergenciaEmHandoff(): Promise<Array<{ kind: string; severity: string; body: string }>> {
+    const { rows } = await pool.query<{ kind: string; severity: string; body: string }>(
+      `select kind, severity, body from agent_inbox_items
+        where organization_id = $1 and ref_id = $2 and title like 'EMERGÊNCIA relatada em conversa%'
+        order by created_at`,
+      [ORG, CONTACT],
+    );
+    return rows;
+  }
+
+  beforeEach(async () => {
+    await pool.query(`update contacts set force_human = true where organization_id = $1 and id = $2`, [ORG, CONTACT]);
+  });
+
+  it("dor no peito com a conversa na equipe → nenhum envio, nenhum modelo, um aviso crítico 'other' sem o texto do paciente", async () => {
+    const erro = await rodaTurno("Estou com uma dor no peito muito forte agora");
+    expect(erro).toBeNull();
+    expect(enviados).toEqual([]);
+    expect(modeloChamado).toBe(0);
+    const avisos = await avisosDeEmergenciaEmHandoff();
+    expect(avisos).toHaveLength(1);
+    expect(avisos[0]).toMatchObject({ kind: "other", severity: "critical" });
+    expect(avisos[0]!.body).toContain("192");
+    expect(avisos[0]!.body).not.toContain("dor no peito");
+    // `kind = 'other'`: o aviso de handoff (dedup por contato) não é tocado.
+    expect(await avisosDeHandoff()).toEqual([]);
+  });
+
+  it("o paciente repete o relato → continua um aviso só (dedup de 3 h)", async () => {
+    await rodaTurno("Estou com uma dor no peito muito forte agora");
+    await rodaTurno("socorro, estou com falta de ar");
+    expect(await avisosDeEmergenciaEmHandoff()).toHaveLength(1);
+  });
+
+  it("autolesão → o aviso pede o CVV 188", async () => {
+    await rodaTurno("não aguento mais viver, penso em me matar");
+    const avisos = await avisosDeEmergenciaEmHandoff();
+    expect(avisos).toHaveLength(1);
+    expect(avisos[0]!.body).toContain("CVV 188");
+  });
+
+  it("mensagem comum na conversa transferida → nada (o turno segue pulado como antes)", async () => {
+    const erro = await rodaTurno("Oi, vocês abrem amanhã?");
+    expect(erro).toBeNull();
+    expect(enviados).toEqual([]);
+    expect(modeloChamado).toBe(0);
+    expect(await avisosDeEmergenciaEmHandoff()).toEqual([]);
+  });
+});
