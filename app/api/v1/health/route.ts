@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { checkRedis, checkSupabase, checkWaha } from "@/lib/health/checks";
+import { checkGatewayWhatsapp } from "@/lib/channels/sonda-gateway";
+import { checkRedis, checkSupabase } from "@/lib/health/checks";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -8,7 +9,7 @@ export async function GET() {
   const [supabase, redis, waha] = await Promise.all([
     checkSupabase(),
     checkRedis(),
-    checkWaha(),
+    checkGatewayWhatsapp(),
   ]);
 
   const checks = { supabase, redis, waha };

@@ -1,6 +1,9 @@
 /**
- * As três sondas do `/api/v1/health`, num lugar só, para a vigia
+ * Sondas de infraestrutura do `/api/v1/health`, num lugar só, para a vigia
  * (`lib/vigia/`) medir exatamente o mesmo que a rota de saúde mede.
+ *
+ * A sonda do gateway de WhatsApp mora em `lib/channels/sonda-gateway.ts`: ela
+ * nomeia o provider, e só `lib/channels/` pode (`scripts/lint-channels.ts`).
  */
 import { env } from "@/lib/env";
 
@@ -9,7 +12,7 @@ export type Check = { status: CheckStatus; latency_ms: number; error?: string };
 
 const TIMEOUT_MS = 3_000;
 
-async function withTimeout<T>(p: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
+export async function withTimeout<T>(p: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
   return Promise.race([
     p,
     new Promise<T>((_, reject) =>
@@ -70,38 +73,6 @@ export async function checkRedis(): Promise<Check> {
           "Content-Type": "application/json",
         },
         body: JSON.stringify(["PING"]),
-        cache: "no-store",
-      }),
-    );
-    if (!res.ok) {
-      return {
-        status: "down",
-        latency_ms: Date.now() - t0,
-        error: `http_${res.status}`,
-      };
-    }
-    return { status: "ok", latency_ms: Date.now() - t0 };
-  } catch (e) {
-    return {
-      status: "down",
-      latency_ms: Date.now() - t0,
-      error: e instanceof Error ? e.message : String(e),
-    };
-  }
-}
-
-export async function checkWaha(): Promise<Check> {
-  const t0 = Date.now();
-  try {
-    const base = env.WAHA_API_BASE_URL;
-    if (!base) {
-      return { status: "degraded", latency_ms: 0, error: "not_configured" };
-    }
-    // /api/sessions valida conectividade E autenticação num tiro só. O WAHA Core não
-    // expõe /api/health (daria 404 mesmo autenticado).
-    const res = await withTimeout(
-      fetch(`${base.replace(/\/$/, "")}/api/sessions`, {
-        headers: env.WAHA_API_KEY ? { "X-Api-Key": env.WAHA_API_KEY } : {},
         cache: "no-store",
       }),
     );

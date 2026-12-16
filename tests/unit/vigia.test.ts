@@ -33,7 +33,7 @@ function leituras(parcial: Partial<Leituras> = {}): Leituras {
   return {
     banco: OK,
     redis: OK,
-    waha: OK,
+    gateway: OK,
     worker: OK,
     dominio: OK,
     sessoes: [],
@@ -53,8 +53,8 @@ describe("avaliar", () => {
     expect(avaliar(leituras(), AGORA)).toEqual({ saudavel: true, problemas: [] });
   });
 
-  it("sonda não configurada (degraded) não é problema: WAHA ausente, dev sem domínio https, deploy sem worker", () => {
-    const r = avaliar(leituras({ waha: NAO_CONFIGURADO, worker: NAO_CONFIGURADO, dominio: NAO_CONFIGURADO }), AGORA);
+  it("sonda não configurada (degraded) não é problema: gateway ausente, dev sem domínio https, deploy sem worker", () => {
+    const r = avaliar(leituras({ gateway: NAO_CONFIGURADO, worker: NAO_CONFIGURADO, dominio: NAO_CONFIGURADO }), AGORA);
     expect(r.saudavel).toBe(true);
   });
 
@@ -72,11 +72,11 @@ describe("avaliar", () => {
     expect(r).toEqual({ saudavel: false, problemas: ["Banco: a API do Supabase não responde (http_503)."] });
   });
 
-  it("Redis, WAHA, worker e domínio fora entram cada um na lista", () => {
+  it("Redis, gateway, worker e domínio fora entram cada um na lista", () => {
     const r = avaliar(
       leituras({
         redis: { status: "down", latency_ms: 1, error: "timeout after 3000ms" },
-        waha: { status: "down", latency_ms: 1, error: "http_401" },
+        gateway: { status: "down", latency_ms: 1, error: "http_401" },
         worker: { status: "down", latency_ms: 1, error: "fetch failed" },
         dominio: { status: "down", latency_ms: 1, error: "http_502" },
       }),
@@ -84,7 +84,7 @@ describe("avaliar", () => {
     );
     expect(r.problemas).toEqual([
       "Redis não responde (timeout after 3000ms).",
-      "WAHA não responde (http_401).",
+      "O gateway do WhatsApp por QR code não responde (http_401).",
       "Worker do agente não responde (fetch failed). Ninguém está respondendo os pacientes.",
       "O domínio público não responde (http_502). Webhook da Meta e acesso à tela podem estar fora.",
     ]);

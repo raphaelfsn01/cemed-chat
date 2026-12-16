@@ -17,7 +17,8 @@ import type { NextRequest } from "next/server";
 import { ok, fail } from "@/lib/api/wrappers";
 import { cronAutorizado } from "@/lib/auth/cron-secret";
 import { env } from "@/lib/env";
-import { checkRedis, checkSupabase, checkWaha } from "@/lib/health/checks";
+import { checkGatewayWhatsapp } from "@/lib/channels/sonda-gateway";
+import { checkRedis, checkSupabase } from "@/lib/health/checks";
 import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
@@ -56,10 +57,10 @@ async function handle(req: NextRequest): Promise<Response> {
 
   const agora = new Date();
   const tentar = (m: () => Promise<Leituras["banco"]>) => comNovaTentativa(m, ESPERA_ANTES_DE_REPETIR_MS);
-  const [banco, redis, waha, worker, dominio] = await Promise.all([
+  const [banco, redis, gateway, worker, dominio] = await Promise.all([
     tentar(checkSupabase),
     tentar(checkRedis),
-    tentar(checkWaha),
+    tentar(checkGatewayWhatsapp),
     tentar(() => sondarHttp(env.WORKER_HEALTH_URL, (s) => s === 200)),
     tentar(() => sondarHttp(urlDoDominio(), (s) => s < 500)),
   ]);
@@ -67,7 +68,7 @@ async function handle(req: NextRequest): Promise<Response> {
   let leituras: Leituras = {
     banco,
     redis,
-    waha,
+    gateway,
     worker,
     dominio,
     sessoes: null,

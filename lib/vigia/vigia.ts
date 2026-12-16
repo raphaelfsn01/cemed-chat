@@ -8,7 +8,7 @@
  *
  * Como funciona:
  *   1. o `scheduler` chama `/api/v1/cron/vigia` a cada 5 min;
- *   2. a rota mede banco, Redis, WAHA, worker, domínio público, sessões de
+ *   2. a rota mede banco, Redis, gateway de WhatsApp, worker, domínio público, sessões de
  *      WhatsApp, a fila de eventos e a de jobs do agente, e os avisos críticos
  *      recentes da Central;
  *   3. `avaliar` (pura) transforma as leituras numa lista de problemas;
@@ -39,7 +39,7 @@ export const SESSAO_FORA_TOLERANCIA_MS = 10 * 60 * 1000;
 /**
  * Sessão fora há mais que isso já foi avisada (o e-mail saiu na transição) e
  * para de contar, para não mascarar a próxima queda. Ex.: o número de teste do
- * WAHA desconectado de propósito.
+ * gateway por QR desconectado de propósito.
  */
 export const SESSAO_FORA_JANELA_MS = 24 * 60 * 60 * 1000;
 
@@ -75,7 +75,8 @@ export interface Parado {
 export interface Leituras {
   banco: Check;
   redis: Check;
-  waha: Check;
+  /** Gateway de WhatsApp por QR code (o número de teste). */
+  gateway: Check;
   worker: Check;
   dominio: Check;
   /** null = não foi possível ler (o banco caiu no meio, por exemplo). */
@@ -109,7 +110,9 @@ export function avaliar(l: Leituras, agora: Date): Resultado {
 
   if (bancoFora) problemas.push(`Banco: a API do Supabase não responde${motivo(l.banco)}.`);
   if (l.redis.status === "down") problemas.push(`Redis não responde${motivo(l.redis)}.`);
-  if (l.waha.status === "down") problemas.push(`WAHA não responde${motivo(l.waha)}.`);
+  if (l.gateway.status === "down") {
+    problemas.push(`O gateway do WhatsApp por QR code não responde${motivo(l.gateway)}.`);
+  }
   if (l.worker.status === "down") {
     problemas.push(`Worker do agente não responde${motivo(l.worker)}. Ninguém está respondendo os pacientes.`);
   }

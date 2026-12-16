@@ -73,7 +73,7 @@ aparecem para quem abre a tela. Nada saía do servidor para avisar alguém.
 | Mensagem | O que fazer |
 |---|---|
 | Banco: a API do Supabase não responde | Painel do Supabase → Project Settings → General → **Restart project** (foi o conserto em 11/2026). Confira o `/api/v1/health` depois. |
-| Redis / WAHA não responde | `docker compose -f docker-compose.prod.yml ps`; reinicie o serviço caído com `up -d <serviço>`. |
+| Redis / gateway do WhatsApp por QR code (WAHA) não responde | `docker compose -f docker-compose.prod.yml ps`; reinicie o serviço caído com `up -d <serviço>`. |
 | WhatsApp (waha) fora do ar: SCAN_QR_CODE ou FAILED | Conexões → reconectar e ler o QR de novo. |
 | WhatsApp (meta_cloud) fora do ar | Conferir o token e o número no painel da Meta. |
 | Worker não responde / mensagens sem processar / fila parada | `docker ps` (o `worker` está de pé?) e `docker logs --since 15m cemed-chat-worker-1`. O worker é construído na VPS: ver `docs/runbooks/deploy.md`. Uma fila parada com o worker de pé pode ser o reaper de um job que ficou `running` num restart (até 10 min); se passar disso, investigar. |
