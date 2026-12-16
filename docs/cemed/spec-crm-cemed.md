@@ -432,6 +432,8 @@ Para risco de autolesão, acrescentar o **CVV — 188** (24h, gratuito).
 
 Depois disso: **não retomar a qualificação comercial**. Marcar a conversa como `urgencia_encaminhada` e notificar um humano imediatamente, dentro ou fora do horário.
 
+**Exceção — conversa que já está com a equipe** (decisão do Raphael, 15/12/2026): o agente não fala no meio do atendimento humano, nem para orientar o 192. Ele abre um aviso **crítico** na Central ("EMERGÊNCIA relatada em conversa que já está com a equipe — responder agora"), no máximo um a cada 3 h por paciente, e quem está atendendo orienta. Motivo: um falso positivo ("dor no peito há uma semana, quero marcar cardiologista") interromperia o atendente, e quem já fala com uma pessoa tem a pessoa para orientá-lo. Código: `lib/agent-engine/agent/emergencia-em-handoff.ts`.
+
 ### 10.2 Fluxo genérico (mensagem de abertura genérica ou origem desconhecida)
 
 ```
