@@ -216,6 +216,7 @@ infraestrutura: quase toda coisa que "aparece sozinha" no painel vem daqui.
 | `recover-stuck-messages` | 1 min | mensagem presa em "enviando" há mais de 5 min vira **falha** e abre aviso na Central |
 | `snooze-watcher` | 5 min | conversa adiada com **Lembrar** voltando para a fila na hora marcada |
 | `attendant-heartbeat` | 5 min | quem está disponível para receber conversa |
+| `vigia` | 5 min | nada na tela: avisa por fora (e-mail/WhatsApp do healthchecks.io) quando banco, Redis, WAHA, worker, domínio, sessão do WhatsApp ou filas do agente param — ver `docs/runbooks/alertas-de-queda.md` |
 | `storage-redaction` | 5 min | mídia sendo apagada de verdade depois de uma anonimização |
 | `contact-avatars` | 10 min | foto do paciente aparecendo na conversa |
 | `risk-watcher` | 15 min | o **Radar** mudando de estado |
@@ -225,6 +226,8 @@ infraestrutura: quase toda coisa que "aparece sozinha" no painel vem daqui.
 
 Se o `scheduler` estiver parado, nada disso acontece **e nenhuma tela dá erro**. O sintoma é
 ausência: o Radar congela, o "Lembrar" não volta, o aviso de mensagem travada nunca aparece.
+Com o `ALERTA_PING_URL` preenchido, essa ausência deixa de ser silenciosa: a `vigia` para de
+pingar e o healthchecks.io avisa.
 
 ## O que o deploy atualiza, e o que não
 

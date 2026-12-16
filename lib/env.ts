@@ -57,6 +57,21 @@ const schema = z.object({
    * lib/auth/invite-token.ts.
    */
   INVITE_TOKEN_SECRET: z.string().optional().default(""),
+  /**
+   * URL de ping do serviço de alerta (healthchecks.io ou compatível). A vigia
+   * (`/api/v1/cron/vigia`, a cada 5 min) pinga aqui quando está tudo bem e
+   * `<url>/fail` com a lista de problemas quando não está. Vazio: a vigia mede
+   * e loga, mas ninguém é avisado. Ver docs/runbooks/alertas-de-queda.md.
+   */
+  // Sem `.url()` de propósito: uma URL mal digitada numa variável OPCIONAL de
+  // alerta não pode derrubar o boot (mesmo critério do SUPPORT_EMAIL). A vigia
+  // valida e o aviso de boot abaixo denuncia.
+  ALERTA_PING_URL: z.string().optional().default(""),
+  /**
+   * `/healthz` do worker do agente, sondado pela vigia. No compose de produção
+   * é `http://worker:8787/healthz`. Vazio = não sonda (deploy sem worker).
+   */
+  WORKER_HEALTH_URL: z.string().optional().default(""),
 
   // Encryption keys (pgcrypto)
   CPF_ENCRYPTION_KEY: required("CPF_ENCRYPTION_KEY"),
@@ -237,6 +252,18 @@ if (!env.INTERNAL_CRON_SECRET) {
   console.warn(
     "[env] INTERNAL_CRON_SECRET not set — cron endpoints accept INTERNAL_SECRET. Set INTERNAL_CRON_SECRET " +
       "(openssl rand -hex 32) so the cron bearer is not the internal secret.",
+  );
+}
+
+if (!env.ALERTA_PING_URL) {
+  console.warn(
+    "[env] No ALERTA_PING_URL — the vigia cron measures but alerts nobody when the system goes down. " +
+      "See docs/runbooks/alertas-de-queda.md.",
+  );
+} else if (!/^https?:\/\/\S+$/.test(env.ALERTA_PING_URL.trim())) {
+  console.warn(
+    "[env] ALERTA_PING_URL is not a valid http(s) URL — the vigia cron will alert nobody. " +
+      "Expected something like https://hc-ping.com/<uuid>.",
   );
 }
 
