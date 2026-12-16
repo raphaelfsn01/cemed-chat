@@ -16,6 +16,7 @@ import type { createAdminClient } from "@/lib/supabase/admin";
 import { ackToStatus } from "@/lib/types/messaging";
 import { bareWaMessageId, chatIdFromWaMessageId } from "@/lib/waha/message-id";
 import { logger } from "@/lib/logger";
+import { applyInboundEffects } from "@/lib/messaging/inbound-effects";
 
 type Admin = ReturnType<typeof createAdminClient>;
 
@@ -136,8 +137,6 @@ async function avisarChatNaoReconhecido(
     console.error("[waha.ingest] o aviso de chat não reconhecido também falhou", error.message);
   }
 }
-
-const STOP_RX = /\b(STOP|PARAR|SAIR|UNSUBSCRIBE)\b/i;
 
 export function verifyHmacSha512(
   rawBody: string,
@@ -437,82 +436,58 @@ async function handleInbound(
 
   await markConversation(admin, session.organization_id, conversationId, "inbound", previewFromMessage(p), now);
 
-  if (p.body && STOP_RX.test(p.body)) {
-    await admin
-      .from("contacts")
-      .update({ is_blocked: true, blocked_reason: "stop_keyword", blocked_at: now })
-      .eq("id", contactId);
-    await audit({
-      action: "contact.blocked",
+  if (!insertedMessage?.id) return;
+  const inboundMessageId = insertedMessage.id;
+
+  // STOP/opt-out, auditoria e o despacho que acorda o agente: os mesmos efeitos
+  // do canal oficial da Meta, num lugar só (ver lib/messaging/inbound-effects.ts).
+  await applyInboundEffects(
+    admin,
+    {
       organizationId: session.organization_id,
-      resourceType: "contact",
-      requestId,
-      metadata: { reason: "stop_keyword", contact_id: contactId },
+      conversationId,
+      contactId,
+      channelSessionId: session.id,
+      messageId: inboundMessageId,
+      body: p.body ?? null,
+      messageType: resolveMessageType(p),
+      rawType: p.type ?? null,
+      externalId: p.id,
+    },
+    { source: "waha_webhook", requestId },
+  );
+
+  admin
+    .rpc("emit_event" as never, {
+      p_event_type: "message.received",
+      p_entity_kind: "message",
+      p_entity_id: inboundMessageId,
+      p_payload: {
+        conversation_id: conversationId,
+        contact_id: contactId,
+        channel_session_id: session.id,
+        body_preview: (p.body ?? "").slice(0, 280),
+      },
+      p_metadata: { source: "waha_webhook", request_id: requestId },
+      p_organization_id: session.organization_id,
+    } as never)
+    .then(({ error }) => {
+      if (error) console.error("[waha.ingest] emit message.received failed", error.message);
     });
-  }
 
-  await audit({
-    action: "message.received",
-    organizationId: session.organization_id,
-    resourceType: "message",
-    requestId,
-    metadata: { conversation_id: conversationId, type: p.type, external_id: p.id },
-  });
-
-  // Dispara o agent-dispatcher worker (fire-and-forget; falha não quebra o 200).
-  if (insertedMessage?.id) {
-    const inboundMessageId = insertedMessage.id;
+  if (mediaUrlOf(p)) {
     admin
       .rpc("emit_event" as never, {
-        p_event_type: "ai_agent.dispatch_requested",
+        p_event_type: "media.persist_requested",
         p_entity_kind: "message",
         p_entity_id: inboundMessageId,
-        p_payload: {
-          organization_id: session.organization_id,
-          conversation_id: conversationId,
-          contact_id: contactId,
-          channel_session_id: session.id,
-          inbound_message_id: inboundMessageId,
-        },
+        p_payload: { message_id: inboundMessageId, conversation_id: conversationId },
         p_metadata: { source: "waha_webhook", request_id: requestId },
         p_organization_id: session.organization_id,
       } as never)
       .then(({ error }) => {
-        if (error) console.error("[waha.ingest] emit dispatch_requested failed", error.message);
+        if (error) console.error("[waha.ingest] emit media.persist_requested failed", error.message);
       });
-
-    admin
-      .rpc("emit_event" as never, {
-        p_event_type: "message.received",
-        p_entity_kind: "message",
-        p_entity_id: inboundMessageId,
-        p_payload: {
-          conversation_id: conversationId,
-          contact_id: contactId,
-          channel_session_id: session.id,
-          body_preview: (p.body ?? "").slice(0, 280),
-        },
-        p_metadata: { source: "waha_webhook", request_id: requestId },
-        p_organization_id: session.organization_id,
-      } as never)
-      .then(({ error }) => {
-        if (error) console.error("[waha.ingest] emit message.received failed", error.message);
-      });
-
-    if (mediaUrlOf(p)) {
-      admin
-        .rpc("emit_event" as never, {
-          p_event_type: "media.persist_requested",
-          p_entity_kind: "message",
-          p_entity_id: inboundMessageId,
-          p_payload: { message_id: inboundMessageId, conversation_id: conversationId },
-          p_metadata: { source: "waha_webhook", request_id: requestId },
-          p_organization_id: session.organization_id,
-        } as never)
-        .then(({ error }) => {
-          if (error) console.error("[waha.ingest] emit media.persist_requested failed", error.message);
-        });
-    }
   }
 }
 
