@@ -3,9 +3,9 @@
  * canal.
  *
  * Existe porque cada canal tinha a sua cópia e as cópias divergiram: o ingest do
- * WAHA bloqueava o contato que mandava STOP, auditava `message.received` e
- * acordava o agente; o da Meta (canal oficial, por onde entram os pacientes)
- * gravava a mensagem e parava. O paciente escrevia, a mensagem aparecia no inbox,
+ * canal de teste bloqueava o contato que mandava STOP, auditava `message.received`
+ * e acordava o agente; o do canal oficial (por onde entram os pacientes) gravava a
+ * mensagem e parava. O paciente escrevia, a mensagem aparecia no inbox,
  * e o agente nunca respondia — sem erro em log, porque nada falhava: o evento que
  * acorda o agente simplesmente não era emitido.
  *
@@ -15,8 +15,8 @@
  *
  * Fora daqui, de propósito:
  *  - o evento `message.received` do event_log: o trigger `trg_messages_emit_event`
- *    já o emite em TODO insert de `messages`, de qualquer canal (o WAHA ainda emite
- *    um segundo à mão, legado anterior a este módulo — não copie para canal novo);
+ *    já o emite em TODO insert de `messages`, de qualquer canal (o ingest do
+ *    canal de teste ainda emite um segundo à mão, legado anterior a este módulo — não copie para canal novo);
  *  - persistência de mídia: depende de como cada canal entrega o binário.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -27,7 +27,7 @@ import { logger } from "@/lib/logger";
 /** Qualquer client com service role — os dois canais tipam o seu de jeito diferente. */
 type Admin = SupabaseClient;
 
-/** Palavra de opt-out no inbound → contato bloqueado (CLAUDE.md, seção WAHA). */
+/** Palavra de opt-out no inbound → contato bloqueado (CLAUDE.md, STOP detection). */
 export const STOP_RX = /\b(STOP|PARAR|SAIR|UNSUBSCRIBE)\b/i;
 
 /**
@@ -53,8 +53,12 @@ export interface InboundGravada {
 }
 
 export interface OrigemInbound {
-  /** Quem recebeu: entra no `metadata` do evento para rastrear o caminho. */
-  source: "waha_webhook" | "meta_webhook";
+  /**
+   * Quem recebeu (ex.: o webhook de cada canal): entra no `metadata` do evento para
+   * rastrear o caminho. Texto livre de propósito: este módulo não nomeia canal
+   * (doutrina de restrição de canal, `pnpm lint:channels`).
+   */
+  source: string;
   requestId: string;
 }
 
