@@ -17,3 +17,13 @@ export const TIPOS_DERIVAVEIS: ReadonlySet<string> = new Set([
 
 /** Estados finais de `messages.media_derived_status` — não há o que esperar. */
 export const DERIVACAO_TERMINADA: ReadonlySet<string> = new Set(["ready", "failed"]);
+
+/**
+ * Corpo provisório de mídia recebida SEM legenda (canal oficial da Meta): `[audio]`,
+ * `[image]`… Mantém o agente sabendo que chegou mídia mesmo antes (ou sem) a
+ * derivação. O media-derive apaga o marcador quando o texto derivado fica pronto,
+ * senão o contexto o mostraria como "legenda do cliente".
+ */
+export function marcadorDeMidia(tipo: string): string {
+  return `[${tipo}]`;
+}

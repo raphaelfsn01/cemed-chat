@@ -17,6 +17,8 @@ import { deriveMediaText, type DeriveDeps } from "@/lib/messaging/media/derive";
 import { TIPOS_DERIVAVEIS } from "@/lib/messaging/media/derivable";
 import { deriveVideoText } from "@/lib/messaging/media/video-derive";
 import { apiTranscriptionProvider } from "@/lib/messaging/media/transcription";
+import { googleDescribeImage, googleTranscriptionProvider } from "@/lib/messaging/media/google-gemini";
+import { marcadorDeMidia } from "@/lib/messaging/media/derivable";
 import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 
@@ -43,6 +45,7 @@ interface MessageRow {
   media_mime: string | null;
   media_storage_path: string | null;
   media_derived_status: string | null;
+  body: string | null;
 }
 
 export async function deriveMessageMedia(row: EventRow): Promise<HandlerResult> {
@@ -53,7 +56,7 @@ export async function deriveMessageMedia(row: EventRow): Promise<HandlerResult> 
   const admin = createAdminClient();
   const { data, error } = await admin
     .from("messages")
-    .select("id, organization_id, type, media_mime, media_storage_path, media_derived_status")
+    .select("id, organization_id, type, media_mime, media_storage_path, media_derived_status, body")
     .eq("id", messageId)
     .eq("organization_id", row.organization_id)
     .maybeSingle();
@@ -87,40 +90,19 @@ export async function deriveMessageMedia(row: EventRow): Promise<HandlerResult> 
     if (dl.error || !dl.data) throw new Error(`storage_download_failed: ${dl.error?.message ?? "no_data"}`);
     const buffer = Buffer.from(await dl.data.arrayBuffer());
 
-    // Credencial BYOK da org p/ visão (imagem).
-    const llmCfg: LlmEdgeConfig = {
-      anthropicApiKey: process.env.ANTHROPIC_API_KEY,
-      openaiApiKey: process.env.OPENAI_API_KEY,
-      cacheTtl: "1h",
-    };
-    const llm = await resolveOrgLlmConfig(derivePool(), llmCfg, row.organization_id);
-
-    // A transcrição é SEMPRE do Whisper (api.openai.com), então precisa de uma
-    // chave OpenAI — não da chave do provedor de chat da org. O comentário
-    // antigo já dizia isso ("senão exige credencial openai dedicada"), mas o
-    // código passava `llm.apiKey` direto: numa org com Anthropic, a chave da
-    // Anthropic era enviada para a OpenAI e voltava 401 em toda tentativa
-    // (visto nesta VPS: media.derive_requested preso com transcription_401,
-    // e o cliente ouvindo "não consigo ouvir áudio" com a chave certa no .env).
-    let openaiKey: string | null = null;
-    if (llm.provider === "openai") {
-      openaiKey = llm.apiKey;
-    } else {
-      try {
-        const oa = await resolveOrgLlmConfig(derivePool(), llmCfg, row.organization_id, {
-          provider: "openai",
-        });
-        openaiKey = oa.apiKey;
-      } catch {
-        openaiKey = null; // sem credencial e sem OPENAI_API_KEY: áudio fica sem transcrição
-      }
-    }
-
-    const deps = buildDeriveDeps(llm, openaiKey);
+    const deps = googleDeriveDeps() ?? (await orgDeriveDeps(row.organization_id));
 
     const text = await deriveMediaText(msg.type, buffer, msg.media_mime ?? "application/octet-stream", deps);
+    // O marcador provisório (`[audio]`, gravado pelo ingest da Meta para mídia sem
+    // legenda) sai quando há texto derivado: no contexto do agente ele apareceria
+    // como "Legenda do cliente: [audio]".
+    const limpaMarcador = text.trim() !== "" && msg.body === marcadorDeMidia(msg.type);
     await admin.from("messages")
-      .update({ media_derived_text: text, media_derived_status: "ready" })
+      .update({
+        media_derived_text: text,
+        media_derived_status: "ready",
+        ...(limpaMarcador ? { body: null } : {}),
+      })
       .eq("id", msg.id).eq("organization_id", msg.organization_id);
     return { consumer_key, status: "ok" };
   } catch (err) {
@@ -131,6 +113,58 @@ export async function deriveMessageMedia(row: EventRow): Promise<HandlerResult> 
     }
     return { consumer_key, status: "error", detail };
   }
+}
+
+/**
+ * Google (Gemini) quando a chave está no ambiente: transcreve e descreve com a
+ * mesma chave, sem depender do provedor de chat da org nem de chave OpenAI.
+ */
+function googleDeriveDeps(): DeriveDeps | null {
+  const apiKey = (process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? "").trim();
+  if (!apiKey) return null;
+  const creds = { apiKey, model: (process.env.GOOGLE_MEDIA_MODEL ?? "").trim() || undefined };
+  const transcriber = googleTranscriptionProvider(creds);
+  const describeImage = googleDescribeImage(creds);
+  return {
+    transcriber,
+    describeImage,
+    extractPdf: extractPdfText,
+    deriveVideo: (buffer) => deriveVideoText(buffer, { transcriber, describeImage }),
+  };
+}
+
+/** Sem Google: Whisper (chave OpenAI) + visão do provedor de chat da org. */
+async function orgDeriveDeps(organizationId: string): Promise<DeriveDeps> {
+  // Credencial BYOK da org p/ visão (imagem).
+  const llmCfg: LlmEdgeConfig = {
+    anthropicApiKey: process.env.ANTHROPIC_API_KEY,
+    openaiApiKey: process.env.OPENAI_API_KEY,
+    cacheTtl: "1h",
+  };
+  const llm = await resolveOrgLlmConfig(derivePool(), llmCfg, organizationId);
+
+  // A transcrição é SEMPRE do Whisper (api.openai.com), então precisa de uma
+  // chave OpenAI — não da chave do provedor de chat da org. O comentário
+  // antigo já dizia isso ("senão exige credencial openai dedicada"), mas o
+  // código passava `llm.apiKey` direto: numa org com Anthropic, a chave da
+  // Anthropic era enviada para a OpenAI e voltava 401 em toda tentativa
+  // (visto nesta VPS: media.derive_requested preso com transcription_401,
+  // e o cliente ouvindo "não consigo ouvir áudio" com a chave certa no .env).
+  let openaiKey: string | null = null;
+  if (llm.provider === "openai") {
+    openaiKey = llm.apiKey;
+  } else {
+    try {
+      const oa = await resolveOrgLlmConfig(derivePool(), llmCfg, organizationId, {
+        provider: "openai",
+      });
+      openaiKey = oa.apiKey;
+    } catch {
+      openaiKey = null; // sem credencial e sem OPENAI_API_KEY: áudio fica sem transcrição
+    }
+  }
+
+  return buildDeriveDeps(llm, openaiKey);
 }
 
 function buildDeriveDeps(

@@ -1,6 +1,6 @@
 /**
  * Consome `media.persist_requested`: baixa o binário da mídia (MediaSource
- * WAHA) e persiste no bucket privado `whatsapp-media`, preenchendo
+ * WAHA por `media_url`, ou Meta por `metadata.meta_media_id`) e persiste no bucket privado `whatsapp-media`, preenchendo
  * media_storage_path/media_size_bytes na linha de `messages`.
  * Retry/backoff é responsabilidade do drain (`lib/event-log/drain.ts`), não
  * deste handler: aqui só retornamos `status:"error"` em falha. O drain conta
@@ -12,6 +12,8 @@
  */
 import type { EventRow, HandlerResult } from "@/lib/event-log/dispatcher";
 import { storagePathFor } from "@/lib/messaging/media/types";
+import { resolveMetaCreds } from "@/lib/channels/meta/credentials";
+import { fetchMetaMedia } from "@/lib/channels/meta/media-source";
 import { fetchWahaMedia } from "@/lib/messaging/media/waha-source";
 import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -28,6 +30,7 @@ interface MessageMediaRow {
   id: string;
   organization_id: string;
   conversation_id: string;
+  channel_session_id: string | null;
   media_url: string | null;
   media_mime: string | null;
   media_storage_path: string | null;
@@ -42,14 +45,18 @@ export async function persistMessageMedia(row: EventRow): Promise<HandlerResult>
   const admin = createAdminClient();
   const { data, error } = await admin
     .from("messages")
-    .select("id, organization_id, conversation_id, media_url, media_mime, media_storage_path, metadata")
+    .select("id, organization_id, conversation_id, channel_session_id, media_url, media_mime, media_storage_path, metadata")
     .eq("id", messageId)
     .eq("organization_id", row.organization_id)
     .maybeSingle();
   if (error) return { consumer_key, status: "error", detail: error.message };
 
   const msg = data as MessageMediaRow | null;
-  if (!msg?.media_url) return { consumer_key, status: "skipped", detail: "no media_url" };
+  const metaMediaId =
+    typeof msg?.metadata?.meta_media_id === "string" ? msg.metadata.meta_media_id : null;
+  if (!msg || (!msg.media_url && !metaMediaId)) {
+    return { consumer_key, status: "skipped", detail: "no media_url" };
+  }
   if (msg.media_storage_path) return { consumer_key, status: "skipped", detail: "already stored" };
 
   const markStatus = async (media_status: "stored" | "failed", patch: Record<string, unknown> = {}) => {
@@ -65,7 +72,9 @@ export async function persistMessageMedia(row: EventRow): Promise<HandlerResult>
 
   let media;
   try {
-    media = await fetchWahaMedia(msg.media_url, msg.media_mime);
+    media = msg.media_url
+      ? await fetchWahaMedia(msg.media_url, msg.media_mime)
+      : await baixarDaMeta(admin, msg, metaMediaId!);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     if (isLastAttempt) {
@@ -109,4 +118,28 @@ export async function persistMessageMedia(row: EventRow): Promise<HandlerResult>
   if (emitErr) logger.warn("[media-persist] emit_event failed (non-blocking)", { message_id: msg.id, detail: emitErr.message });
 
   return { consumer_key, status: "ok" };
+}
+
+/**
+ * Mídia recebida pelo canal oficial: o token é o do número que RECEBEU (sessão da
+ * mensagem, da mesma organização), nunca um escolhido pelo payload do evento.
+ */
+async function baixarDaMeta(
+  admin: ReturnType<typeof createAdminClient>,
+  msg: MessageMediaRow,
+  mediaId: string,
+) {
+  if (!msg.channel_session_id) throw new Error("meta_media_sem_sessao");
+  const { data: sessao, error } = await admin
+    .from("channel_sessions")
+    .select("meta_phone_number_id")
+    .eq("id", msg.channel_session_id)
+    .eq("organization_id", msg.organization_id)
+    .maybeSingle();
+  if (error) throw new Error(`meta_media_sessao: ${error.message}`);
+  const phoneNumberId = (sessao as { meta_phone_number_id: string | null } | null)?.meta_phone_number_id;
+  if (!phoneNumberId) throw new Error("meta_media_sessao_sem_numero");
+  const creds = await resolveMetaCreds(admin, phoneNumberId);
+  if (!creds) throw new Error("meta_media_sem_credencial");
+  return fetchMetaMedia(mediaId, creds, msg.media_mime);
 }
