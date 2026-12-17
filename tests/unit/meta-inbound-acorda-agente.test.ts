@@ -85,6 +85,7 @@ function eventoMeta(over: Partial<InboundMessageEvent> = {}): InboundMessageEven
     profileName: "Paciente",
     sentAt: new Date("2026-12-16T12:00:00Z"),
     type: "text",
+    rawType: "text",
     text: "Bom dia, queria marcar uma consulta",
     media: null,
     ...over,
@@ -186,34 +187,63 @@ describe("inbound da Meta acorda o agente", () => {
     expect(updates.some((u) => u.table === "contacts")).toBe(false);
   });
 
-  it("áudio da Meta não deixa o agente esperando uma transcrição que não vem", async () => {
-    // Mídia da Meta não é baixada (o media-persist só sabe baixar do WAHA), então
-    // nenhuma derivação acontece. Sem estado final, o drain adia o turno até o
-    // teto de 45s antes de responder — atraso puro em cada áudio de paciente.
-    const { admin, inserts } = adminFalso();
+  it("mídia da Meta pede o download (media.persist_requested) com o id da mensagem", async () => {
+    // Sem isto a mídia nunca era baixada: sem arquivo, sem transcrição do áudio e
+    // sem descrição da imagem — o agente só via o marcador.
+    const { admin, rpcs, inserts } = adminFalso();
     await ingestMetaInbound(
       admin as never,
-      eventoMeta({ type: "audio", text: null, media: { id: "m1", url: null, mime: "audio/ogg", voice: true } }),
+      eventoMeta({ type: "audio", rawType: "audio", text: null, media: { id: "123", url: null, mime: "audio/ogg", voice: true } }),
       "req-1",
     );
+    const pedido = rpcs.find((c) => c.fn === "emit_event" && c.args.p_event_type === "media.persist_requested");
+    expect(pedido?.args).toMatchObject({
+      p_entity_id: "msg-1",
+      p_organization_id: "org-1",
+      p_payload: { message_id: "msg-1", conversation_id: "conversa-1" },
+    });
     const linha = inserts.find((i) => i.table === "messages")!.row;
-    expect(linha.media_derived_status).toBe("failed");
+    expect(linha.metadata).toMatchObject({ meta_media_id: "123", meta_type: "audio" });
+    // A derivação vai acontecer: o drain deve esperá-la, então nada de estado final aqui.
+    expect(linha.media_derived_status).toBeUndefined();
+  });
+
+  it("texto não pede download de mídia", async () => {
+    const { admin, rpcs } = adminFalso();
+    await ingestMetaInbound(admin as never, eventoMeta(), "req-1");
+    expect(rpcs.some((c) => c.args.p_event_type === "media.persist_requested")).toBe(false);
   });
 
   it("áudio da Meta chega ao agente como [audio], não como mensagem em branco", async () => {
     const { admin, inserts, rpcs } = adminFalso();
     await ingestMetaInbound(
       admin as never,
-      eventoMeta({ type: "audio", text: null, media: { id: "m1", url: null, mime: "audio/ogg", voice: true } }),
+      eventoMeta({ type: "audio", rawType: "audio", text: null, media: { id: "m1", url: null, mime: "audio/ogg", voice: true } }),
       "req-1",
     );
     expect(inserts.find((i) => i.table === "messages")!.row.body).toBe("[audio]");
     expect(despachos(rpcs)).toHaveLength(1);
   });
 
+  it("aviso de sistema da Meta (troca de número) não acorda o agente", async () => {
+    const { admin, rpcs } = adminFalso();
+    await ingestMetaInbound(admin as never, eventoMeta({ type: "system", rawType: "system", text: "mudou de número" }), "req-1");
+    expect(despachos(rpcs)).toHaveLength(0);
+  });
+
+  it("figurinha não ganha marcador no corpo", async () => {
+    const { admin, inserts } = adminFalso();
+    await ingestMetaInbound(
+      admin as never,
+      eventoMeta({ type: "sticker", rawType: "sticker", text: null, media: { id: "5", url: null, mime: "image/webp", voice: false } }),
+      "req-1",
+    );
+    expect(inserts.find((i) => i.table === "messages")!.row.body).toBeNull();
+  });
+
   it("reação 👍 entra no histórico mas não acorda o agente (Meta)", async () => {
     const { admin, inserts, rpcs } = adminFalso();
-    const r = await ingestMetaInbound(admin as never, eventoMeta({ type: "reaction", text: null }), "req-1");
+    const r = await ingestMetaInbound(admin as never, eventoMeta({ type: "reaction", rawType: "reaction", text: "👍" }), "req-1");
     expect(r.status).toBe("ingested");
     expect(inserts.some((i) => i.table === "messages")).toBe(true);
     expect(despachos(rpcs)).toHaveLength(0);

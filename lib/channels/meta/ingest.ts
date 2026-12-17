@@ -23,8 +23,9 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import { logger } from "@/lib/logger";
 import { applyInboundEffects } from "@/lib/messaging/inbound-effects";
-import { TIPOS_DERIVAVEIS } from "@/lib/messaging/media/derivable";
+import { TIPOS_DERIVAVEIS, marcadorDeMidia } from "@/lib/messaging/media/derivable";
 
 import { ARCHIVED_AT, queryTolerantToMissingArchived } from "../archived";
 import { phoneLookupVariants } from "../phone-variants";
@@ -83,12 +84,13 @@ async function findContactByVariants(
 
 /** Prévia curta para a lista de conversas. Mídia vira rótulo, nunca URL. */
 function previewOf(e: InboundMessageEvent): string {
-  if (e.type === "text") return (e.text ?? "").slice(0, 120);
   if (e.type === "audio") return e.media?.voice ? "🎤 Mensagem de voz" : "🎵 Áudio";
   if (e.type === "image") return "📷 Imagem";
   if (e.type === "video") return "🎬 Vídeo";
   if (e.type === "document") return "📎 Documento";
-  return `[${e.type}]`;
+  if (e.type === "sticker") return "Figurinha";
+  // text, contact, location e o que virou texto (botão, lista): o próprio conteúdo.
+  return (e.text ?? `[${e.type}]`).slice(0, 120);
 }
 
 export async function ingestMetaInbound(
@@ -142,21 +144,22 @@ export async function ingestMetaInbound(
       contact_id: contactId as string,
       direction: "inbound",
       status: "delivered",
-      type: e.type === "text" ? "text" : e.type,
-      // Mídia sem texto ganha o marcador `[tipo]`: é o que o contexto do agente
-      // mostra para mídia sem transcrição, e só aparece quando há `media_url` —
-      // que a Meta não preenche. Sem isto o agente recebia um áudio como mensagem
-      // em branco e respondia no escuro.
-      body: e.text ?? (e.media ? `[${e.type}]` : null),
+      // Já normalizado para o CHECK de `messages.type` (conteudoDaMensagemMeta).
+      type: e.type,
+      // Mídia sem texto ganha o marcador `[tipo]`: o agente pode responder antes
+      // de a mídia ser baixada e transcrita (ou se o download falhar), e sem o
+      // marcador ele via uma mensagem em branco. Quando a transcrição fica pronta,
+      // o media-derive apaga o marcador (MARCADOR_DE_MIDIA) para ele não virar
+      // "legenda" no contexto.
+      // Figurinha fica sem marcador: não é derivada, e com corpo ela perde o
+      // visual de figurinha no inbox.
+      body: e.text ?? (e.media && TIPOS_DERIVAVEIS.has(e.type) ? marcadorDeMidia(e.type) : null),
       external_id: e.externalId,
       media_mime: e.media?.mime ?? null,
       sent_at: e.sentAt.toISOString(),
-      metadata: e.media ? { meta_media_id: e.media.id, voice: e.media.voice } : {},
-      // Mídia da Meta NÃO é baixada: o media-persist só sabe buscar do WAHA, então
-      // transcrição/descrição nunca acontecem para este canal. Sem um estado final
-      // aqui, o drain adia o turno do agente até o teto de espera (45s) aguardando
-      // uma derivação que não vem — atraso puro em todo áudio de paciente.
-      ...(TIPOS_DERIVAVEIS.has(e.type) ? { media_derived_status: "failed" } : {}),
+      metadata: e.media
+        ? { meta_type: e.rawType, meta_media_id: e.media.id, voice: e.media.voice }
+        : { meta_type: e.rawType },
     })
     .select("id")
     .maybeSingle();
@@ -196,11 +199,32 @@ export async function ingestMetaInbound(
       messageId,
       body: e.text,
       messageType: e.type,
-      rawType: e.type,
+      rawType: e.rawType,
       externalId: e.externalId,
     },
     { source: "meta_webhook", requestId },
   );
+
+  // Mídia: baixar da Graph API e guardar no bucket (media-persist), que então pede
+  // a transcrição/descrição (media-derive). Enquanto isso o drain segura o turno do
+  // agente (até 45s) esperando o texto derivado — o mesmo caminho do WAHA.
+  if (e.media) {
+    const { error: erroMidia } = await admin.rpc("emit_event" as never, {
+      p_event_type: "media.persist_requested",
+      p_entity_kind: "message",
+      p_entity_id: messageId,
+      p_payload: { message_id: messageId, conversation_id: conversationId as string },
+      p_metadata: { source: "meta_webhook", request_id: requestId },
+      p_organization_id: orgId,
+    } as never);
+    if (erroMidia) {
+      logger.error("meta.ingest: falha ao pedir o download da mídia", {
+        organization_id: orgId,
+        message_id: messageId,
+        erro: erroMidia.message,
+      });
+    }
+  }
 
   return { status: "ingested", messageId, conversationId: conversationId as string };
 }

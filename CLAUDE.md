@@ -230,8 +230,9 @@ operar a produção, valem estes fatos (levantados em 2026-10-20):
 - **Sentry e IA dependem das chaves no `.env`:**
   - `SENTRY_DSN` vazio → erros vão para o **Sentry da comunidade (terceiros)**;
     `off` → desligado; DSN próprio → seu Sentry. Só o app usa (o worker não).
-  - IA: sem `OPENAI_API_KEY`, RAG/embeddings e transcrição de áudio ficam
-    desligados; AI Gateway e Anthropic só valem se as chaves estiverem
+  - IA: sem `OPENAI_API_KEY`, RAG/embeddings ficam desligados; transcrição de
+    áudio e descrição de imagem usam o Google (Gemini) se houver
+    `GOOGLE_GENERATIVE_AI_API_KEY`, senão o Whisper da OpenAI, senão ficam desligadas; AI Gateway e Anthropic só valem se as chaves estiverem
     preenchidas. O boot do app lista o que está faltando (`[env] No ...`).
 - **Backup do banco: externo e cifrado** (`scripts/backup/`, runbook
   `docs/runbooks/backup-e-restauracao.md`): diário para o R2 com age, alerta no

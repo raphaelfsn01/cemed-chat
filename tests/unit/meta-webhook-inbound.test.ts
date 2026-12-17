@@ -143,6 +143,8 @@ describe("payload capenga não vira linha meia-boca", () => {
         },
       ],
     }) as InboundMessageEvent[];
-    expect(e).toMatchObject({ type: "location", text: null, media: null });
+    // Sem coordenadas, o texto é o marcador: a equipe vê que algo chegou
+    // (conteudoDaMensagemMeta). Mídia continua não inventada.
+    expect(e).toMatchObject({ type: "location", rawType: "location", text: "[localização]", media: null });
   });
 });

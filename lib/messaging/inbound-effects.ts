@@ -32,10 +32,11 @@ export const STOP_RX = /\b(STOP|PARAR|SAIR|UNSUBSCRIBE)\b/i;
 
 /**
  * Tipos que entram no histórico mas não pedem resposta. Uma reação 👍 à resposta
- * do agente abria um turno novo — o agente "respondia" a um joinha. O restante do
+ * do agente abria um turno novo — o agente "respondia" a um joinha. `system` é
+ * aviso do canal (ex.: troca de número), não fala do paciente. O restante do
  * engine já ignora `reaction` (aviso de transferência, reagendamento da janela).
  */
-const NAO_ACORDA_O_AGENTE: ReadonlySet<string> = new Set(["reaction"]);
+const NAO_ACORDA_O_AGENTE: ReadonlySet<string> = new Set(["reaction", "system"]);
 
 export interface InboundGravada {
   organizationId: string;

@@ -105,6 +105,11 @@ const schema = z.object({
   VERCEL_AI_GATEWAY_URL: z.string().optional().default(""),
   ANTHROPIC_API_KEY: z.string().optional().default(""),
   OPENAI_API_KEY: z.string().optional().default(""),
+  // Google (Gemini): transcrição de áudio e descrição de imagem recebidos. Com a
+  // chave, tem precedência sobre o Whisper/visão do provedor da org. Ver
+  // lib/messaging/media/google-gemini.ts.
+  GOOGLE_GENERATIVE_AI_API_KEY: z.string().optional().default(""),
+  GOOGLE_MEDIA_MODEL: z.string().optional().default(""),
 
   // Fusão (Fase 4): DONO ÚNICO dos eventos ai_agent.dispatch_requested.
   // 'engine' (default) = o worker agent-engine é o único consumidor (o cron
@@ -217,8 +222,15 @@ if (!env.AI_GATEWAY_API_KEY && !env.ANTHROPIC_API_KEY && !env.OPENROUTER_API_KEY
 }
 if (!env.OPENAI_API_KEY) {
   console.warn(
-    "[env] No OPENAI_API_KEY set — RAG embedding unavailable (bot answers without retrieved context) " +
-      "AND voice-note transcription is off (the agent will ask leads to resend audio as text).",
+    "[env] No OPENAI_API_KEY set — RAG embedding unavailable (bot answers without retrieved context)" +
+      (env.GOOGLE_GENERATIVE_AI_API_KEY
+        ? "."
+        : " AND voice-note transcription is off (the agent will ask leads to resend audio as text)."),
+  );
+}
+if (!env.GOOGLE_GENERATIVE_AI_API_KEY) {
+  console.warn(
+    "[env] No GOOGLE_GENERATIVE_AI_API_KEY set — audio/image derivation uses OpenAI Whisper and the org's chat provider (if any).",
   );
 }
 if (!env.IMPERSONATE_COOKIE_SECRET || env.IMPERSONATE_COOKIE_SECRET.length < 32) {

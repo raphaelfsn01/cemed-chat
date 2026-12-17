@@ -75,8 +75,15 @@ export interface InboundMessageEvent {
   from: string;
   profileName: string | null;
   sentAt: Date;
-  /** `text` | `audio` | `image` | `video` | `document` | `sticker` | … */
+  /**
+   * Tipo JÁ no vocabulário de `messages.type` (ver `conteudoDaMensagemMeta`). A Meta
+   * manda tipos que o banco não aceita (`interactive`, `button`, `contacts`, …);
+   * gravá-los crus fazia o insert falhar e a mensagem sumir.
+   */
   type: string;
+  /** Tipo como a Meta mandou — diagnóstico e auditoria. */
+  rawType: string;
+  /** Texto legível: corpo, legenda da mídia, título do botão, contato, local. */
   text: string | null;
   media: {
     id: string;
@@ -132,6 +139,98 @@ function str(v: unknown): string | null {
   return typeof v === "string" && v.length > 0 ? v : null;
 }
 
+function obj(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+/** Tipos de mídia que a Meta entrega com `id` para download pela Graph API. */
+export const TIPOS_DE_MIDIA_META: ReadonlySet<string> = new Set([
+  "image",
+  "audio",
+  "video",
+  "document",
+  "sticker",
+]);
+
+/**
+ * O tipo da Meta traduzido para o vocabulário de `messages.type` (CHECK
+ * `messages_type_check`), com o conteúdo legível que a equipe e o agente leem.
+ *
+ * Existe porque o ingest gravava o `type` cru. `interactive` (o paciente tocou
+ * num botão ou item de lista), `button` (resposta rápida de template), `contacts`
+ * (cartão de contato) e `unsupported` violam o CHECK: o insert falhava, a rota
+ * devolvia 200 (para a Meta não re-entregar em loop) e a mensagem se perdia —
+ * justamente a resposta de quem clicou num botão que NÓS mandamos.
+ *
+ * Regra: nada é descartado. O que o banco não tem como tipo próprio vira `text`
+ * com o conteúdo por extenso; o desconhecido vira `text` com o marcador `[tipo]`,
+ * para a equipe ver que algo chegou.
+ */
+export function conteudoDaMensagemMeta(raw: Record<string, unknown>): {
+  type: string;
+  text: string | null;
+} {
+  const tipo = str(raw.type) ?? "unknown";
+  const corpo = obj(raw[tipo]);
+
+  switch (tipo) {
+    case "text":
+      return { type: "text", text: str(corpo.body) };
+    case "image":
+    case "video":
+    case "document":
+      // Legenda é o que o paciente escreveu junto da mídia — não pode sumir.
+      return { type: tipo, text: str(corpo.caption) };
+    case "audio":
+    case "sticker":
+      return { type: tipo, text: null };
+    case "reaction":
+      return { type: "reaction", text: str(corpo.emoji) };
+    case "interactive": {
+      const resposta = obj(corpo.button_reply ?? corpo.list_reply ?? corpo.nfm_reply);
+      const titulo = str(resposta.title) ?? str(resposta.body);
+      const descricao = str(resposta.description);
+      const texto = [titulo, descricao].filter(Boolean).join(" — ");
+      return { type: "text", text: texto || "[interactive]" };
+    }
+    case "button":
+      // Resposta rápida de TEMPLATE: o texto do botão é a resposta do paciente.
+      return { type: "text", text: str(corpo.text) ?? str(corpo.payload) ?? "[button]" };
+    case "contacts": {
+      const lista = Array.isArray(raw.contacts) ? (raw.contacts as unknown[]) : [];
+      const linhas = lista.map((c) => {
+        const contato = obj(c);
+        const nome = str(obj(contato.name).formatted_name) ?? "Contato";
+        const fones = (Array.isArray(contato.phones) ? contato.phones : [])
+          .map((f) => str(obj(f).phone))
+          .filter((f): f is string => f !== null);
+        return fones.length > 0 ? `${nome}: ${fones.join(", ")}` : nome;
+      });
+      return {
+        type: "contact",
+        text: linhas.length > 0 ? `Contato compartilhado — ${linhas.join("; ")}` : "[contato]",
+      };
+    }
+    case "location": {
+      const partes = [str(corpo.name), str(corpo.address)].filter(Boolean);
+      const lat = typeof corpo.latitude === "number" ? corpo.latitude : null;
+      const lng = typeof corpo.longitude === "number" ? corpo.longitude : null;
+      if (lat !== null && lng !== null) partes.push(`(${lat}, ${lng})`);
+      return {
+        type: "location",
+        text: partes.length > 0 ? `Localização: ${partes.join(" ")}` : "[localização]",
+      };
+    }
+    case "system":
+      // Aviso da própria Meta (ex.: o paciente trocou de número). Fica no histórico
+      // para a equipe, mas não é fala do paciente — o agente não responde a ele.
+      return { type: "system", text: str(corpo.body) ?? "[system]" };
+    default:
+      // `unsupported`, `order`, `request_welcome` e o que a Meta inventar.
+      return { type: "text", text: `[${tipo}]` };
+  }
+}
+
 /**
  * Extrai os eventos que nos interessam. **Evento desconhecido é IGNORADO, não erro** —
  * a Meta re-entrega tudo que não recebe 2xx, então devolver falha para um evento que
@@ -174,7 +273,8 @@ export function parseMetaWebhook(envelope: MetaWebhookEnvelope): MetaWebhookEven
 
           const perfil = contatos.find((c) => str(c.wa_id) === from);
           const tipo = str(raw.type) ?? "unknown";
-          const corpoMidia = raw[tipo] as Record<string, unknown> | undefined;
+          const conteudo = conteudoDaMensagemMeta(raw);
+          const corpoMidia = TIPOS_DE_MIDIA_META.has(tipo) ? obj(raw[tipo]) : undefined;
 
           out.push({
             kind: "inbound_message",
@@ -185,8 +285,9 @@ export function parseMetaWebhook(envelope: MetaWebhookEnvelope): MetaWebhookEven
             profileName: str((perfil?.profile as Record<string, unknown> | undefined)?.name),
             // A Meta manda epoch em SEGUNDOS, string. Passar direto ao Date daria 1970.
             sentAt: new Date(Number(str(raw.timestamp) ?? "0") * 1000),
-            type: tipo,
-            text: tipo === "text" ? str((raw.text as Record<string, unknown>)?.body) : null,
+            type: conteudo.type,
+            rawType: tipo,
+            text: conteudo.text,
             media:
               corpoMidia && str(corpoMidia.id)
                 ? {
