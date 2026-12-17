@@ -23,6 +23,9 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import { applyInboundEffects } from "@/lib/messaging/inbound-effects";
+import { TIPOS_DERIVAVEIS } from "@/lib/messaging/media/derivable";
+
 import { ARCHIVED_AT, queryTolerantToMissingArchived } from "../archived";
 import { phoneLookupVariants } from "../phone-variants";
 import type { InboundMessageEvent } from "./webhook";
@@ -91,6 +94,7 @@ function previewOf(e: InboundMessageEvent): string {
 export async function ingestMetaInbound(
   admin: Admin,
   e: InboundMessageEvent,
+  requestId: string,
 ): Promise<IngestOutcome> {
   const sessao = await sessionByPhoneNumberId(admin, e.phoneNumberId);
   // Sem sessão: a mensagem é de um número que não administramos. Devolver 200 (o
@@ -139,11 +143,20 @@ export async function ingestMetaInbound(
       direction: "inbound",
       status: "delivered",
       type: e.type === "text" ? "text" : e.type,
-      body: e.text,
+      // Mídia sem texto ganha o marcador `[tipo]`: é o que o contexto do agente
+      // mostra para mídia sem transcrição, e só aparece quando há `media_url` —
+      // que a Meta não preenche. Sem isto o agente recebia um áudio como mensagem
+      // em branco e respondia no escuro.
+      body: e.text ?? (e.media ? `[${e.type}]` : null),
       external_id: e.externalId,
       media_mime: e.media?.mime ?? null,
       sent_at: e.sentAt.toISOString(),
       metadata: e.media ? { meta_media_id: e.media.id, voice: e.media.voice } : {},
+      // Mídia da Meta NÃO é baixada: o media-persist só sabe buscar do WAHA, então
+      // transcrição/descrição nunca acontecem para este canal. Sem um estado final
+      // aqui, o drain adia o turno do agente até o teto de espera (45s) aguardando
+      // uma derivação que não vem — atraso puro em todo áudio de paciente.
+      ...(TIPOS_DERIVAVEIS.has(e.type) ? { media_derived_status: "failed" } : {}),
     })
     .select("id")
     .maybeSingle();
@@ -165,9 +178,29 @@ export async function ingestMetaInbound(
     p_at: e.sentAt.toISOString(),
   } as never);
 
-  return {
-    status: "ingested",
-    messageId: (inserida as { id: string } | null)?.id ?? "",
-    conversationId: conversationId as string,
-  };
+  const messageId = (inserida as { id: string } | null)?.id;
+  if (!messageId) {
+    return { status: "failed", reason: "mensagem: insert sem id de retorno" };
+  }
+
+  // Opt-out, auditoria e — o que faltava — o despacho que ACORDA O AGENTE. Os
+  // mesmos efeitos do WAHA, no mesmo lugar (lib/messaging/inbound-effects.ts):
+  // antes, esta função parava no carimbo e o paciente ficava sem resposta.
+  await applyInboundEffects(
+    admin,
+    {
+      organizationId: orgId,
+      conversationId: conversationId as string,
+      contactId: contactId as string,
+      channelSessionId: sessao.id,
+      messageId,
+      body: e.text,
+      messageType: e.type,
+      rawType: e.type,
+      externalId: e.externalId,
+    },
+    { source: "meta_webhook", requestId },
+  );
+
+  return { status: "ingested", messageId, conversationId: conversationId as string };
 }
